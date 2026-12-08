@@ -3,7 +3,7 @@
 把 `C:\Program Files\scnet-client\计算服务.exe`（Electron 客户端）的免费模型额度接进 Agent2API。
 Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，可直接在 Agent2API 里导入 ZIP。
 
-- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.1**（当前）　许可：AGPL-3.0-only
+- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.2**（当前）　许可：AGPL-3.0-only
   （包 id 原为 `agent2api-wasm-scnet`；因社区收录清单禁止占用官方前缀 `agent2api-wasm-`，发布版改为现 id；provider id 不变，账号不受影响）
 - 管理面：`https://www.scnet.cn`（`Token:` 头 + 会话 Cookie）
 - 模型面：`https://api.scnet.cn/api/llm/v1`（`Authorization: Bearer <apiKey>`）
@@ -12,9 +12,9 @@ Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，�
 ## 导入
 
 Agent2API → 插件 → 导入本地 ZIP：
-`dist/scnet-agent2api-0.1.1-wasm32-unknown-unknown.zip`
+`dist/scnet-agent2api-0.1.2-wasm32-unknown-unknown.zip`
 
-当前包 SHA256：`4fc0e53df3f3722041d958051f29d4443a9149f97020af867ce258dfbe486294`
+当前包 SHA256：`6ea181be30451f3a014fc7bacdee4a8f81ab0d4076495dd25fef5506f6927d19`
 （包内 pack.json / wasm.json 均无 BOM、无重复键，严格 JSON 解析通过。）
 
 ## 三种登录（与桌面端同协议）
@@ -70,7 +70,22 @@ Agent2API → 插件 → 导入本地 ZIP：
   面板据此可算 TTFT 与 tokens/s（cached_tokens 即 prompt 缓存命中数）。
 - 上游 gzip/deflate/**brotli** 响应由插件自解（整包与 SSE 流式两条路径），响应头不区分大小写取值，头缺失时按魔数兜底。
 
-## 0.1.1 新增：模型额度精准识别（本次改动）
+## 0.1.2 新增：请求前额度预检（限制器精准到模型，本次改动）
+
+0.1.1 的精准识别是「打完上游、拿到 402 再归因」，仍会白白消耗一次上游调用。0.1.2 把判定前移到**发请求之前**：
+
+1. **`preflight_quota()`**：对话前用账号额度清单判定目标模型——
+   - 模型不在免费额度清单 → 直接返回 `402 quota_exhausted`，消息列出当前有额度的模型与剩余量，**不下发上游**；
+   - 模型在清单但余额为 0 → 直接返回 `402`「免费额度已用尽（已用 N tokens）」；
+   - 读不到明细（KEY 登录）→ 放行，仍由 402 归因兜底（失败开放，不误拦）。
+2. **额度清单缓存**：`quota_plans()` 按账号作用域写宿主 state（TTL 60s），命中缓存时零管理面请求；未命中才打一次 `/resource/list/statistics`。
+   同模型多套餐按 `resourceId` 求和，`0/0` 失效套餐剔除，模型名匹配大小写不敏感且允许后缀变体（`SCNet-Max-128k` → `SCNet-Max`）。
+3. **窗口标注**：余额为 0 的模型窗口 label 追加「（额度已用尽）」，面板一眼看出哪个模型不能用了。
+
+实测（2026-12-09，真实账号）：有额度模型 `GLM-5.3-Flash / SCNet-Max`；请求 `GLM-5.4` 在预检即被拦截，
+消息为「模型「GLM-5.4」不在本账号的免费额度范围｜当前有额度的模型：GLM-5.3-Flash(剩 87901150) / SCNet-Max(剩 14721716)」，未触达上游。
+
+## 0.1.1 新增：模型额度精准识别
 
 1. **用量窗口聚合**：上游 `resource/list/statistics` 的 `list` 是「套餐×模型」条目，同一模型会有多条
    （活动赠送包 / 基础包 / 已失效包）。0.1.0 逐条照搬 → 同名窗口重复 + `0/0` 脏窗口 + `resetsAt: null`（面板显示"未返回重置时间"）。
@@ -99,8 +114,8 @@ Agent2API → 插件 → 导入本地 ZIP：
 
 ## 发布与收录
 
-- **GitHub Release**：`v0.1.1`（当前，正式非 prerelease）附 `scnet-agent2api-0.1.1-wasm32-unknown-unknown.zip` 与同名 `.sha256`；`v0.1.0` 保留为历史回滚点，不原地覆盖。
-- **Gitee Release**：`v0.1.0` 仍需同步至 0.1.1（令牌过期，待补）。
+- **GitHub Release**：`v0.1.2`（当前，正式非 prerelease）附 `scnet-agent2api-0.1.2-wasm32-unknown-unknown.zip` 与同名 `.sha256`；`v0.1.1`、`v0.1.0` 保留为历史（各自原包，不原地覆盖）。
+- **Gitee Release**：`v0.1.0` 仍需同步至 0.1.2（令牌过期，待补）。
 - **自定义插件源（已上线）**：Agent2API → 插件 → 插件设置 → 插件源，填
   `https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json`
   （schemaVersion 2，含本插件与 WorkSwarm 插件；catalog 内版本与资产随新版更新）。
@@ -143,4 +158,4 @@ pwsh -File build.ps1 -SdkPath <Agent2Providers\wasm\sdk 本地路径>
 - `pack.json` / `wasm.json`　插件清单与能力/origin 声明
 - `assets/scnet.png|svg`　图标（提取自计算服务.exe）
 - `probe-scnet.mjs` / `check-activity.mjs` / `sms-probe.mjs` / `smoke-test.mjs`　真机验证脚本
-- `dist/`　wasm 与可导入 ZIP（仅 0.1.0）
+- `dist/`　wasm 与可导入 ZIP（当前 0.1.2；旧版包留在 Release 里，不进仓）
