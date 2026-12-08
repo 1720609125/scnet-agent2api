@@ -1,0 +1,30 @@
+﻿[package]
+name = "agent2api-wasm-scnet"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Agent2API provider plugin: SCNet (超算互联网 / 曙光计算服务) free models via password / SMS / API key"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+agent2api-wasm-sdk = { git = "https://github.com/ProvidersPlugin/Agent2Providers", branch = "main" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli = "7"
+rsa = "0.9"
+rand_core = "0.6"
+getrandom = { version = "0.2", features = ["custom"] }
+aes = "0.8"
+ecb = "0.1"
+cipher = { version = "0.4", features = ["block-padding", "alloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
