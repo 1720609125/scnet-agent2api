@@ -2,7 +2,7 @@
   "id": "scnet-agent2api",
   "name": "SCNet",
   "description": "接入国家超算互联网（曙光计算服务桌面端）的免费模型额度：账号密码 / 短信验证码 / API KEY 三种登录，对话走 api.scnet.cn/api/llm/v1，支持模型目录、免费额度查询与会话自动续期。",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "protocol": 1,
   "license": "AGPL-3.0-only",
   "provider_category": "agent",
