@@ -1,0 +1,132 @@
+# SCNet Agent2API Provider Plugin（超算互联网 / 曙光「计算服务」桌面端）
+
+把 `C:\Program Files\scnet-client\计算服务.exe`（Electron 客户端）的免费模型额度接进 Agent2API。
+Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，可直接在 Agent2API 里导入 ZIP。
+
+- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.0**　许可：AGPL-3.0-only
+  （包 id 原为 `agent2api-wasm-scnet`；因社区收录清单禁止占用官方前缀 `agent2api-wasm-`，发布版改为现 id；provider id 不变，账号不受影响）
+- 管理面：`https://www.scnet.cn`（`Token:` 头 + 会话 Cookie）
+- 模型面：`https://api.scnet.cn/api/llm/v1`（`Authorization: Bearer <apiKey>`）
+- 免费额度只覆盖 **GLM-5.3-Flash** 与 **SCNet-Max**；其余模型上游返回 402 Insufficient Balance，插件归类为 `quota_limited`。
+
+## 导入
+
+Agent2API → 插件 → 导入本地 ZIP：
+`dist/scnet-agent2api-0.1.0-wasm32-unknown-unknown.zip`
+
+当前包 SHA256：`375f628921a503b4a57bc77c644e1bbe9c11d7498a203d2ecf17479176aad3ca`
+（包内 pack.json / wasm.json 均无 BOM、无重复键，严格 JSON 解析通过。）
+
+## 三种登录（与桌面端同协议）
+
+1. **账号密码登录 —— 常驻内联表单，不隐藏**（methodIndex 0，`type: api` + `prompts`）
+   - 采用官方范例（astudio / autoclaw / atomcode）的内联表单形状：账号、密码两个输入框**直接显示在登录面板上**，
+     填完提交即走 `account.normalize`（`source.kind=manual` / `payload.inputs`），**没有"按钮→弹层"二次交互**。
+   - 接口 `/ac/api/auth/loginDesktopClient.action`，**表单编码**（JSON 提交会报 1003 params not enough）。
+   - 密码用客户端内置 RSA-512 公钥（SPKI）做 PKCS#1 v1.5 加密后 base64，`encrypted=true`；明文上限 53 字节。
+   - 密码只在内存中加密提交，不落盘；登录失败信息会做密码脱敏；空账号/空密码在插件侧直接报"请填写账号与密码"。
+2. **短信验证码登录**（methodIndex 1，标准 sms 能力 + `admin.action` 双入口）
+   - 发码 `/ac/api/auth/sendDesktopClientPhoneCode.action{phoneNum}`；
+   - 校验 `/ac/api/auth/loginDesktopClientByPhoneCode.action{messageCode,…}`，**必须带上发码那一步的 Set-Cookie**（插件用登录态快照保存 Cookie jar）。
+   - 宿主受控任务入口 `admin.action`（action=`login.sms.send` / `login.sms.verify`，参数在 `payload`）与顶层方法同时支持；结果写墓碑，迟到查询幂等重放。
+   - **服务端短信通道当前故障（与插件无关）**：2026-12-08 用账号真实绑定手机号实测，参考实现头口径 / 桌面端完整头口径 / 带会话 Cookie 口径
+     三种变体全部返回 `1016 sending message code failed`（见 `sms-probe.mjs`）。此刻桌面客户端自身发短信同样会失败。
+     插件原样透传服务端错误并附引导：确认绑定手机号、稍后重试、或改用账号密码 / API KEY。
+3. **KEY 登录**（methodIndex 2，api 表单）
+   - 直接填 `sk-…` API Key（管理面「API Key」页或桌面端同款 Activity Key）。
+   - 导入时用 `/models` 校验有效性；KEY 登录没有管理面会话，用量/管理面签到不可用（面板会给出提示），对话与设备券签到不受影响。
+
+附加通道：`account.normalize` 也接受 `desktop_token`（即桌面端 `%APPDATA%\scnet-client\config.json` 里的 `accessToken`），
+走 `/ac/api/auth/loginDesktopClientByToken.action` 重建 Cookie 会话后自动补齐 accountId / groupId / Activity Key，
+等价于"复用桌面端已登录状态"，免输密码。注意桌面端退出登录/会话轮换会清空该字段，此时请用密码或 KEY。
+
+会话续期：`/acx/user/users/current-user-info?includeToken=true&refresh=true`；401 时用 desktopToken 重建；
+账号 secret 更新走宿主 `account.update` CAS，避免并发覆盖。
+
+## 活动自动签到（已实现并真机验证）
+
+桌面端并没有"签到按钮"，它的"活动"= **活动券领取/兑换**，插件完全对齐：
+
+1. `POST /acx/operation/market/activity/published/list`（`activityType=clientActivity, status=enable`）
+   → 逐条 `POST /acx/market/coupon/claim-and-redeem {activityCode}`。
+   **注意：券接口要的 activityCode 是列表里的 `marketActivityId`**（如 `8pL1aTrZ` = 「客户端每日领取Token活动」）。
+2. 设备券：`2kFHnfgb`（券码 = AES-128-ECB/Pkcs7/base64(设备序列号, key=`1234567890abcdef`)）与 `4BORvkfC`（空券码），
+   走 `POST /acx/market/coupon/activity/redeem`；每设备每账号只领一次（secret 里 `redeemed` 标记）。
+   序列号与桌面端 `app.get-serial-number` 同源：`(Get-CimInstance Win32_BIOS).SerialNumber`。
+   WASM 拿不到本机序列号时可在账号附加字段 `device_serial` 手填；不填则跳过设备券、不影响每日活动。
+
+触发时机：`checkin.rolling.v1` 能力 + 每天（北京时区）**首次 token 续期自动跑一次**，失败不阻断对话；
+宿主入口 `checkin.claim`（执行）与 `claim.status`（只读预览，无领取副作用）；原 `checkin` 入口保留。
+
+真机结果（2026-12-08）：
+- 每日 Token 活动当天桌面端 00:48 已领过 → 插件重复领取返回 `MARKET030037 您已试用过此商品` → 记为 skipped（正确幂等行为），次日自动再领。
+- 设备券两枚当前服务端返回 `1001`（活动不可用；桌面端 redeem-status 同样 status=0 从未领到）→ 记 skipped 并不标记已领，日后活动恢复会自动重试。
+
+## 用量与速度
+
+- `usage.query` → 宿主标准 `windows` 形状：总额度窗口 + 每个免费模型窗口（token 计），数值兼容上游字符串形态。
+  实测：总额度 130,000,000 tokens、已用 ≈28,595,724。
+- 对话请求自动补 `stream_options.include_usage`，SSE 末尾 usage 帧含 `prompt_tokens / completion_tokens / prompt_tokens_details.cached_tokens`，
+  面板据此可算 TTFT 与 tokens/s（cached_tokens 即 prompt 缓存命中数）。
+- 上游 gzip/deflate/**brotli** 响应由插件自解（整包与 SSE 流式两条路径），响应头不区分大小写取值，头缺失时按魔数兜底。
+
+## 本版（0.1.0 重置包）包含的全部修复
+
+1. **公开视图字段白名单**：宿主只允许官方键集（quwork 源码注释明示白名单）。自定义键（`id`/`loginKind`/`apiKeyTail`/`freeModels`）
+   会被判"插件公开视图包含受保护内容或字段类型无效"。现仅用
+   `name/uid/nickname/accountId/tokenTail/hasToken/available/hasCredentials/hasAccessToken/hasSession/hasRefreshToken/canRefresh/desktopAuth`，
+   全标量字符串/布尔，并做凭据子串泄露扫描；`account.normalize` 兼容 `secret` / `payload.secret` / `pluginSecret` / `source.payload.inputs` 多信封。
+2. **密码界面常驻直显**：methodIndex 0 改官方内联表单（`type: api` + `prompts[username, password(secret)]`），不再按钮→弹层。
+3. **短信双入口**：顶层 sms 方法 + `admin.action(login.sms.send/verify)`；1016 为服务端通道故障（真号三变体实测坐实）。
+4. **pack.json 无 BOM**：build.ps1 打包前字节级 BOM 防护，宿主严格 JSON 解析通过（"格式无效或存在重复字段"已修）。
+5. **登录状态机墓碑化**：submit 后写 `done`/`failed` 墓碑（120s），宿主迟到 poll 幂等重放真实结果，不再误报"登录已过期或取消"。
+6. **签到宿主入口对齐**：`checkin.claim` / `claim.status`，官方报告形状 `{outcome,message,credit,streak,retryAt}`。
+7. **请求头与桌面端对齐**：`source: Electron`、`version: 4.2.3`、`Accept-Encoding` 含 `br`、表单 `charset=UTF-8`；
+   短信发码按参考实现最小头口径（仅 form + `User-Agent: scnet-client/4.1.2`）。
+
+## 发布与收录
+
+- **Gitee Release**：`v0.1.0` 正式 Release（非 prerelease）附 `scnet-agent2api-0.1.0-wasm32-unknown-unknown.zip` 与同名 `.sha256`，匿名下载已校验。
+- **自定义插件源（已上线）**：Agent2API → 插件 → 插件设置 → 插件源，填
+  `https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json`
+  （schemaVersion 2，含本插件与 WorkSwarm 插件，资产指向各自 Gitee Release）。
+- **社区自动收录（GitHub 通道）**：官方后台只扫 GitHub。需①公开非归档仓库根目录含 `pack.json`(protocol 1)/`wasm.json`(abi 1)；②正式 Release 附 `{id}-{version}-wasm32-unknown-unknown.zip`；③Topics 加 `agent2api-plugin`。包 id 不得占用官方前缀 `agent2api-wasm-`（故本包 id 为 `scnet-agent2api`）。镜像脚本见会话 scratch `github-mirror.mjs`（传 GitHub token 即一键完成三步）。
+
+## 验证
+
+```powershell
+# 真机全链路诊断（默认只读；--mint 才签发 Activity Key）
+node probe-scnet.mjs
+# 活动券协议核对（默认只读；--claim 才真领）
+node check-activity.mjs [--claim]
+# 短信通道三变体实测（argv 传绑定手机号；只发码不验码）
+node sms-probe.mjs <手机号>
+# 插件 WASM 端到端冒烟（Node 模拟宿主 ABI + curl 真打上游；含真领活动券与免费模型对话）
+node smoke-test.mjs
+```
+
+冒烟通过项（2026-12-08 全绿）：init/ping、login_methods 三入口形状、normalize（desktop_token 与 KEY 双路径）、
+**normalize 常驻表单路由（空密码→参数校验）**、**admin.action 短信路由**、**view 全标量白名单**、token.ensure、
+models.refresh、usage windows、checkin 幂等 skipped、GLM-5.3-Flash 流式对话 200 + finish=stop + [DONE] + usage 帧、
+402→quota_limited、密码交互字段与取消墓碑。
+桌面 accessToken 被客户端清空时冒烟自动回退客户端凭据目录 KEY（`~/.sclaw/agent/scnet-credentials/*.json`），管理面断言条件跳过。
+
+## 构建
+
+```powershell
+pwsh -File build.ps1 -SdkPath <Agent2Providers\wasm\sdk 本地路径>
+```
+
+- 依赖：Rust stable（含 `wasm32-unknown-unknown` target）。本机 rustup 网络安装挂死时，可按
+  `https://rsproxy.cn/dist/<date>/<component>-<ver>-<target>.tar.gz` 手动下载 rustc/cargo/rust-std(host+wasm)/rust-mingw
+  解包合并进 `%USERPROFILE%\.rustup\toolchains\stable-x86_64-pc-windows-gnu`（注意组件 tar 包内还有一层同名目录）。
+- `build.ps1` 优先直调工具链 bin 下的 cargo，绕开 rustup proxy 的组件 manifest 校验。
+- 纯 wasm 无系统熵源：`getrandom` 启用 `custom` feature 并注册到宿主 `random.bytes`（RSA 填充随机数同源）。
+
+## 目录
+
+- `src/lib.rs`　全部协议与 ABI 实现
+- `pack.json` / `wasm.json`　插件清单与能力/origin 声明
+- `assets/scnet.png|svg`　图标（提取自计算服务.exe）
+- `probe-scnet.mjs` / `check-activity.mjs` / `sms-probe.mjs` / `smoke-test.mjs`　真机验证脚本
+- `dist/`　wasm 与可导入 ZIP（仅 0.1.0）
