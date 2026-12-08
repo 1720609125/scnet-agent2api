@@ -83,6 +83,13 @@ Agent2API → 插件 → 导入本地 ZIP：
 6. **签到宿主入口对齐**：`checkin.claim` / `claim.status`，官方报告形状 `{outcome,message,credit,streak,retryAt}`。
 7. **请求头与桌面端对齐**：`source: Electron`、`version: 4.2.3`、`Accept-Encoding` 含 `br`、表单 `charset=UTF-8`；
    短信发码按参考实现最小头口径（仅 form + `User-Agent: scnet-client/4.1.2`）。
+8. **模型额度精准识别（用量窗口）**：上游 `resource/list/statistics` 的 `list` 是「套餐×模型」条目，
+   同一模型会出现多条（活动赠送包 / 基础包 / 已失效包）。旧版逐条照搬 → 同名窗口重复 + `0/0` 脏窗口 + `resetsAt: null`（面板显示"未返回重置时间"）。
+   现按 `resourceId` 聚合（余额/已用求和、标注套餐数），过滤额度为 0 的失效套餐，窗口带官方 `models` 字段把额度精确绑定到模型 id，
+   无重置时间时**不写该字段**（对齐官方范例"缺读数不写零"）。总窗口改为「套餐合计」并单独分组。
+9. **402 精准归因**：`402 Insufficient Balance` 旧版只归成 `quota_exhausted`，无法区分"模型本来没免费额度"与"额度用尽"。
+   现在 402 时按账号额度资源清单判定：模型不在清单 → 明确提示"该模型不在免费额度范围（列出可用模型）"；在清单 → "额度已用尽，等待重置或领券"；
+   KEY 登录读不到明细时给保守提示。
 
 ## 发布与收录
 
