@@ -1,0 +1,29 @@
+{
+  "abi": 1,
+  "verified": false,
+  "requires": [
+    "http.v1",
+    "http.timeout.v1",
+    "resources.v1",
+    "accounts.cas.v1",
+    "accounts.identity.v1",
+    "catalog.v1",
+    "chat.stream.v1",
+    "login.forms.v1",
+    "login.sms.v1",
+    "login.interaction.v1",
+    "checkin.rolling.v1",
+    "native.helpers.v1",
+    "random.v1",
+    "state.v1",
+    "clock.v1",
+    "locks.v1",
+    "errors.v1"
+  ],
+  "origins": [
+    "https://www.scnet.cn",
+    "https://api.scnet.cn"
+  ],
+  "memory_mib": 128,
+  "concurrency": 4
+}
