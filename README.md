@@ -3,7 +3,7 @@
 把 `C:\Program Files\scnet-client\计算服务.exe`（Electron 客户端）的免费模型额度接进 Agent2API。
 Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，可直接在 Agent2API 里导入 ZIP。
 
-- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.1**（当前）　许可：AGPL-3.0-only
+- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.2**（当前，未发布）　许可：AGPL-3.0-only
   （包 id 原为 `agent2api-wasm-scnet`；因社区收录清单禁止占用官方前缀 `agent2api-wasm-`，发布版改为现 id；provider id 不变，账号不受影响）
 - 管理面：`https://www.scnet.cn`（`Token:` 头 + 会话 Cookie）
 - 模型面：`https://api.scnet.cn/api/llm/v1`（`Authorization: Bearer <apiKey>`）
@@ -12,9 +12,9 @@ Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，�
 ## 导入
 
 Agent2API → 插件 → 导入本地 ZIP：
-`dist/scnet-agent2api-0.1.1-wasm32-unknown-unknown.zip`
+`dist/scnet-agent2api-0.1.2-wasm32-unknown-unknown.zip`
 
-当前包 SHA256：`4286ff5da585306adcaf7e6e8eb2a347767d6ad5c3861c8053654320cb412974`
+当前包 SHA256：`27b06f94c20c38d2ef9d382dfcf44d351224f117ceed4cbcd926fd00956030d6`（305,904 字节）
 （包内 pack.json / wasm.json 均无 BOM、无重复键，严格 JSON 解析通过。）
 
 ## 三种登录（与桌面端同协议）
@@ -29,9 +29,19 @@ Agent2API → 插件 → 导入本地 ZIP：
    - 发码 `/ac/api/auth/sendDesktopClientPhoneCode.action{phoneNum}`；
    - 校验 `/ac/api/auth/loginDesktopClientByPhoneCode.action{messageCode,…}`，**必须带上发码那一步的 Set-Cookie**（插件用登录态快照保存 Cookie jar）。
    - 宿主受控任务入口 `admin.action`（action=`login.sms.send` / `login.sms.verify`，参数在 `payload`）与顶层方法同时支持；结果写墓碑，迟到查询幂等重放。
-   - **服务端短信通道当前故障（与插件无关）**：2026-12-08 用账号真实绑定手机号实测，参考实现头口径 / 桌面端完整头口径 / 带会话 Cookie 口径
-     三种变体全部返回 `1016 sending message code failed`（见 `sms-probe.mjs`）。此刻桌面客户端自身发短信同样会失败。
-     插件原样透传服务端错误并附引导：确认绑定手机号、稍后重试、或改用账号密码 / API KEY。
+   - **服务端已恢复，根因是客户端版本校验**：发码/登录请求的 `User-Agent` 必须是 `scnet-client/<客户端版本>`，
+     旧版号（4.1.2）会被服务端直接判 `1016 sending message code failed`。0.1.2 起与常量 `CLIENT_VERSION`（4.2.3）同源，
+     发码请求头也只保留 `content-type` + `User-Agent`（实测多加 `source/version/accept` 反而 1016）。
+   - 实测（2026-12-09，真实绑定手机号）：`UA scnet-client/4.2.3` → `code=0 success`、短信到达并返回 ticket；
+     `UA scnet-client/4.1.2`、axios UA、带 `+86` 前缀、带 `sensors_anon_id` 的变体均为 1016（见 `probe-sms2.mjs`）。
+   - 验证码校验补 `sensors_anon_id`（随机 32 位 hex）+ `isSevenDaysValidity=true`，与桌面端 `phoneLogin` 同参。
+   - 错误归因细化：`1006` 验证码无效/过期、`1021` 请求过于频繁（5 分钟）、`1022` 手机号未绑定账号、`1016` 其余发码失败。
+   - 端到端实测（2026-12-09，0.1.2）：发码 → 收码 → `login.sms.verify` 一次通过，签出 `accessToken` / `accountId` / `api_key`
+     （登录账号 `l52805817`，手机号绑定账号与桌面端当前登录账号可能不同）；随后 `usage.query` 正常返回
+     GLM-5.3-Flash 99.26%、SCNet-Max（2 个套餐叠加）4.67%，`claim.status` 显示两枚客户端活动券均已领取。
+   - **返回值合同（宿主校验）**：`login.sms.verify` 成功必须**直接返回账号对象**（`identity` / `public` / `secret` 在顶层），
+     失败用 `Err` 抛出；绝不要包成 `{"state":"done","account":{…}}`，否则宿主报
+     「插件必须返回稳定、非空的账号身份」（校验点：`plugin_host/wasm/host.rs` 的 `validate_identity`）。
 3. **KEY 登录**（methodIndex 2，api 表单）
    - 直接填 `sk-…` API Key（管理面「API Key」页或桌面端同款 Activity Key）。
    - 导入时用 `/models` 校验有效性；KEY 登录没有管理面会话，用量/管理面签到不可用（面板会给出提示），对话与设备券签到不受影响。
@@ -64,8 +74,8 @@ Agent2API → 插件 → 导入本地 ZIP：
 
 ## 用量与速度
 
-- `usage.query` → 宿主标准 `windows` 形状：总额度窗口 + 每个免费模型窗口（token 计），数值兼容上游字符串形态。
-  实测：总额度 130,000,000 tokens、已用 ≈28,595,724。
+- `usage.query` → 宿主标准 `windows` 形状，**逐模型**输出（无「套餐合计」窗口）：同一模型的多个免费套餐自动叠加
+  （`limit=ΣpurchaseCount`、`remaining=Σbalance`），只给「还有余额」的模型建窗口，全部套餐用完即整模型受限。
 - 对话请求自动补 `stream_options.include_usage`，SSE 末尾 usage 帧含 `prompt_tokens / completion_tokens / prompt_tokens_details.cached_tokens`，
   面板据此可算 TTFT 与 tokens/s（cached_tokens 即 prompt 缓存命中数）。
 - 上游 gzip/deflate/**brotli** 响应由插件自解（整包与 SSE 流式两条路径），响应头不区分大小写取值，头缺失时按魔数兜底。
