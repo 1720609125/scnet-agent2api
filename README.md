@@ -3,7 +3,7 @@
 把 `C:\Program Files\scnet-client\计算服务.exe`（Electron 客户端）的免费模型额度接进 Agent2API。
 Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，可直接在 Agent2API 里导入 ZIP。
 
-- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.2**（当前，未发布）　许可：AGPL-3.0-only
+- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.3**（当前，未发布）　许可：AGPL-3.0-only
   （包 id 原为 `agent2api-wasm-scnet`；因社区收录清单禁止占用官方前缀 `agent2api-wasm-`，发布版改为现 id；provider id 不变，账号不受影响）
 - 管理面：`https://www.scnet.cn`（`Token:` 头 + 会话 Cookie）
 - 模型面：`https://api.scnet.cn/api/llm/v1`（`Authorization: Bearer <apiKey>`）
@@ -12,9 +12,9 @@ Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，�
 ## 导入
 
 Agent2API → 插件 → 导入本地 ZIP：
-`dist/scnet-agent2api-0.1.2-wasm32-unknown-unknown.zip`
+`dist/scnet-agent2api-0.1.3-wasm32-unknown-unknown.zip`
 
-当前包 SHA256：`27b06f94c20c38d2ef9d382dfcf44d351224f117ceed4cbcd926fd00956030d6`（305,904 字节）
+当前包 SHA256：`15982d78494e41b2e5c120c2e15450d66d283bb13ed753f499e0316339a5b86e`（307,193 字节）
 （包内 pack.json / wasm.json 均无 BOM、无重复键，严格 JSON 解析通过。）
 
 ## 三种登录（与桌面端同协议）
@@ -75,23 +75,40 @@ Agent2API → 插件 → 导入本地 ZIP：
 ## 用量与速度
 
 - `usage.query` → 宿主标准 `windows` 形状，**逐模型**输出（无「套餐合计」窗口）：同一模型的多个免费套餐自动叠加
-  （`limit=ΣpurchaseCount`、`remaining=Σbalance`），只给「还有余额」的模型建窗口，全部套餐用完即整模型受限。
+  （`limit=ΣpurchaseCount`、`remaining=Σbalance`）。**有效套餐一律建窗口，剩 0 也保留**，只剔除已停用/已过期的；
+  另附 `quotaSources`（id=模型 id，限制器可按模型精确判定）与顶层 `totalLeft`（合计剩余，供「全部模型」条件使用）。
 - 对话请求自动补 `stream_options.include_usage`，SSE 末尾 usage 帧含 `prompt_tokens / completion_tokens / prompt_tokens_details.cached_tokens`，
   面板据此可算 TTFT 与 tokens/s（cached_tokens 即 prompt 缓存命中数）。
 - 上游 gzip/deflate/**brotli** 响应由插件自解（整包与 SSE 流式两条路径），响应头不区分大小写取值，头缺失时按魔数兜底。
 
-## 0.1.1：逐模型额度窗口 + 请求前预检（本次改动）
+## 0.1.3：额度窗口不再隐藏「有效但已用尽」的套餐
 
-### 一、同模型多套餐自动叠加，只给「还有额度」的模型建窗口
+面板/限制器此前只给「还有余额」的模型建窗口，导致两种情况失真：模型额度为 0 时窗口直接消失、限制器拿不到该模型的数据，
+账号所有模型都用尽时也不会出现「限制器 · 账号已跳过」。本版：
+
+1. **只剔除过期/停用**：`status=disable` 或 `expireTime`（兼容 `endTime` / `validEndTime`，秒/毫秒均可）已过的套餐才排除；
+   有效但 `balance=0` 的套餐继续建窗口（`remaining=0`、`remainingPercent=0`）。
+2. **补 `quotaSources`**：每个模型一条，`id`/`models` 用模型 id，带 `remaining/total/used/remainingPercent/expiresAt`，
+   限制器条件可按模型精确选源，命中时账号行显示「限制器 · N 个模型」。
+3. **补顶层 `totalLeft`**：按模型合计剩余；宿主「账号主额度 · 全部模型」只认这个标量，
+   缺了它条件永远判不出真假。全部模型为 0 时 `totalLeft=0`，账号会被跳过并显示「限制器 · 账号已跳过」。
+4. 请求前预检沿用原有语义：模型不在清单或合计剩余 0 → 直接 402，不白耗上游调用。
+
+离线验证（`test-usage-mock.mjs`，宿主 `http` 打桩 + 真实 wasm）：
+- 部分为 0：`GLM-5.3-Flash` 保留 `limit=10,000,000 / remaining=0`（过期套餐未计入）、`SCNet-Max` 两套餐叠加 `500/300`，`totalLeft=300`；
+- 全部为 0：两个模型窗口都保留，`totalLeft=0`。
+
+## 0.1.1：逐模型额度窗口 + 请求前预检
+
+### 一、同模型多套餐自动叠加（0.1.3 起零额度的有效套餐也保留）
 
 上游 `resource/list/statistics` 的 `list` 是「套餐×模型」条目：同一模型会同时挂着多张券/多个套餐
 （活动赠送包、基础包、已用尽待过期的包），每条有 `purchaseCount`（套餐总量）、`balance`（剩余）、`status`、`expireTime`。本版：
 
-1. **自动叠加**：按 `resourceId` 把同模型所有 `enable` 套餐的 `purchaseCount` 与 `balance` 分别求和，
-   窗口 `limit` = 套餐总量之和、`remaining` = 剩余之和、`amount` = 差值；`disable`（已过期/已停用）的套餐直接剔除。
-2. **用完才限制**：只要该模型还有任意一个套餐有剩余，窗口就保留且按叠加后的比例显示；
-   所有套餐都归零（合计剩余 = 0）时该模型不再出现在窗口里，请求前预检直接返回 402。
-3. 窗口 `key`/`label`/`models` 都用模型 id；多套餐时 label 标注「（N 个套餐叠加）」；**不输出总额窗口**（原「套餐合计」已彻底移除），无重置时间时不写 `resetsAt`。
+1. **自动叠加**：按 `resourceId` 把同模型所有有效套餐的 `purchaseCount` 与 `balance` 分别求和，
+   窗口 `limit` = 套餐总量之和、`remaining` = 剩余之和、`amount` = 差值；停用/过期套餐直接剔除。
+2. **用完才限制**：窗口始终保留（0 也显示），请求前预检按「合计剩余 = 0」直接返回 402。
+3. 窗口 `key`/`label`/`models` 都用模型 id，标题即模型名（不写 `window` 字段，否则宿主把未知窗口码直接显示成 `model`）；多套餐时 label 标注「（N 个套餐叠加）」；**不输出总额窗口**（原「套餐合计」已彻底移除），无重置时间时不写 `resetsAt`。
 
 实测（真实账号）：`GLM-5.3-Flash` 单套餐 `100,000,000` 总量 / 剩 `87,900,674`（87.9%）；
 `SCNet-Max` 两张套餐叠加成 `60,000,000` 总量 / 剩 `14,721,716`（24.5%），窗口 label 显示「SCNet-Max（2 个套餐叠加）」。
