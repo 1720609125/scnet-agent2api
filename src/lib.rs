@@ -1,4 +1,4 @@
-//! SCNet（国家超算互联网 / 曙光 "计算服务" 桌面端 4.2.3）免费模型 Agent2API 提供商插件。
+//! SCNet（国家超算互联网 / 曙光 "计算服务" 桌面端 4.3.0）免费模型 Agent2API 提供商插件。
 //!
 //! 三种登录：账号密码（RSA-PKCS1 加密后表单提交）、手机短信验证码（先发码再校验）、
 //! 粘贴 LLM API KEY。登录成功后按桌面端同一流程签发/复用 Activity API Key，
@@ -44,7 +44,7 @@ const COUPON_STATUS: &str = "/acx/market/coupon/redeem-status";
 /// 桌面端设备活动券的 AES-128-ECB 固定密钥（crypto-js Utf8.parse）。
 const COUPON_AES_KEY: &[u8; 16] = b"1234567890abcdef";
 /// 桌面端 package.json / scnetBuild.version（请求头 version 字段同源）。
-const CLIENT_VERSION: &str = "4.2.3";
+const CLIENT_VERSION: &str = "4.3.0";
 
 /// 桌面端内置的登录密码 RSA 公钥（SPKI DER，512-bit，PKCS#1 v1.5 填充）。
 const RSA_SPKI: &str = "MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBALaXEnbjI6fjy+t9W9AiO/KS0q+b/OZFS+7ykinLbiriUx9P8BcuuHnVbXNiZp5jW70eVGBtX4DhGUPzJa1YT/8CAwEAAQ==";
@@ -254,8 +254,10 @@ fn auth_form(path: &str, form: &str, cookie: &str) -> Result<(Value, Vec<(String
 
 fn auth_form_with(path: &str, form: &str, cookie: &str, minimal: bool) -> Result<(Value, Vec<(String, String)>)> {
     let mut headers = if minimal {
-        // 短信链路用参考实现（RrOrange/magpie-scnet-auth，作者本机实测）口径：仅 form + scnet-client UA
-        json!({ "content-type": "application/x-www-form-urlencoded", "user-agent": "scnet-client/4.1.2" })
+        // 登录链路（短信/密码表单）口径：仅 form + scnet-client UA。
+        // 服务端会校验 UA 里的客户端版本（实测 4.1.2 → 1016，4.2.3 → code 0），故与 CLIENT_VERSION 同源。
+        let ua = format!("scnet-client/{}", CLIENT_VERSION);
+        json!({ "content-type": "application/x-www-form-urlencoded", "user-agent": ua })
     } else {
         let mut h = base_headers();
         h["content-type"] = json!("application/x-www-form-urlencoded; charset=UTF-8");
@@ -651,8 +653,13 @@ fn sms_send(params: &Value) -> Result<Value> {
     let form = format!("phoneNum={}", form_encode(&phone));
     let (v, resp) = auth_form_with(SEND_SMS, &form, "", true)?;
     login_code_ok(&v).map_err(|e| {
-        if e.message.contains("1016") {
-            Error::http(401, format!("{}（短信通道失败：请确认填写的是账号绑定手机号、稍后重试；也可改用账号密码或 API KEY 登录）", e.message))
+        if e.message.contains("1022") {
+            Error::http(401, "该手机号未注册或未绑定 SCNet 账号（1022），请改用账号密码或 API KEY 登录")
+                .with_code("login_failed")
+        } else if e.message.contains("1021") {
+            Error::http(429, "验证码请求过于频繁（1021），请 5 分钟后再试").with_code("login_failed")
+        } else if e.message.contains("1016") {
+            Error::http(401, format!("{}（SCNet 拒绝发送验证码：请确认该手机号是账号绑定的安全手机，或 5 分钟后再试；也可改用账号密码 / API KEY 登录）", e.message))
                 .with_code("login_failed")
         } else { e }
     })?;
@@ -673,11 +680,16 @@ fn sms_verify(params: &Value) -> Result<Value> {
         .map_err(|_| Error::http(400, "短信登录参数无效"))?;
     let snapshot = state::get(Scope::Login, SMS_KEY, 1)?;
     if snapshot.value["phase"].as_str() == Some("done") {
-        return Ok(login::done(snapshot.value["account"].clone()));
+        // 宿主合同：login.sms.verify 成功必须直接返回账号对象（identity/public/secret 在顶层），
+        // 不能包成 {state:"done", account:{…}}，否则宿主报「插件必须返回稳定、非空的账号身份」。
+        let account = snapshot.value["account"].clone();
+        if account["identity"].as_str().map(|v| !v.trim().is_empty()).unwrap_or(false) {
+            return Ok(account);
+        }
     }
     if snapshot.value["phase"].as_str() == Some("failed") {
-        return Ok(json!({ "state": "failed",
-            "message": snapshot.value["message"].as_str().unwrap_or("SCNet 短信登录失败") }));
+        return Err(Error::http(401, snapshot.value["message"].as_str().unwrap_or("SCNet 短信登录失败"))
+            .with_code("login_failed"));
     }
     let created = snapshot.value["created_at"].as_i64().unwrap_or(0);
     let ticket = req.ticket["ticket"].as_str().unwrap_or("");
@@ -692,12 +704,18 @@ fn sms_verify(params: &Value) -> Result<Value> {
         .map(|m| m.values().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("; "))
         .unwrap_or_default();
     let result = (|| -> Result<Value> {
+        let anon = random_hex(16)?;
         let form = format!(
-            "messageCode={}&sensors_anon_id=&isSevenDaysValidity=true",
-            form_encode(req.code.trim())
+            "messageCode={}&sensors_anon_id={}&isSevenDaysValidity=true",
+            form_encode(req.code.trim()),
+            anon
         );
         let (v, resp) = auth_form_with(LOGIN_SMS, &form, &cookie, true)?;
-        login_code_ok(&v)?;
+        login_code_ok(&v).map_err(|e| {
+            if e.message.contains("1006") {
+                Error::http(401, "验证码无效或已过期（1006），请重新发送").with_code("login_failed")
+            } else { e }
+        })?;
         let mut secret = new_secret("sms");
         secret["cookies"] = snapshot.value["cookies"].clone();
         feed_cookies(&mut secret, &resp);
@@ -708,19 +726,20 @@ fn sms_verify(params: &Value) -> Result<Value> {
         account_json(&secret)
     })();
     let current = state::get(Scope::Login, SMS_KEY, 1)?;
-    // 墓碑 + 幂等：与密码登录同口径，宿主迟到查询可重放结果
+    // 墓碑 + 幂等：成功后重放同一个账号对象（顶层 identity），失败按宿主合同返回错误
     match result {
         Ok(account) => {
             let _ = cas_replace(&current, SMS_KEY, json!({
                 "phase": "done", "created_at": sdk::now(), "account": account
             }), 120_000);
-            Ok(login::done(account))
+            Ok(account)
         }
         Err(e) => {
+            let message = e.message.clone();
             let _ = cas_replace(&current, SMS_KEY, json!({
-                "phase": "failed", "created_at": sdk::now(), "message": e.message
+                "phase": "failed", "created_at": sdk::now(), "message": message
             }), 120_000);
-            Ok(json!({ "state": "failed", "message": e.message }))
+            Err(e)
         }
     }
 }
@@ -1031,31 +1050,51 @@ fn usage_query() -> Result<Value> {
         return Ok(json!({ "provider": PROVIDER, "windows": [] }));
     }
     let data = mgmt(&mut secret, "POST", STATISTICS, Some(&json!({ "accountId": account_id })))?;
-    let balance = num(&data["totalBalance"]);
-    let used = num(&data["totalUsed"]);
-    let total = balance + used;
-    let percent = if total > 0.0 { balance / total * 100.0 } else { 0.0 };
-    let mut windows = vec![json!({
-        "label": "免费额度（token）", "window": "total", "key": "total", "unit": "tokens",
-        "amount": used, "remaining": balance, "limit": total,
-        "remainingPercent": percent, "resetsAt": Value::Null
-    })];
-    if let Some(list) = data["list"].as_array() {
-        for r in list {
-            let model = r["resourceId"].as_str().unwrap_or("");
-            if model.is_empty() { continue; }
-            let b = num(&r["balance"]);
-            let u = num(&r["used"]);
-            let t = b + u;
-            windows.push(json!({
-                "label": model, "window": "model", "key": model, "unit": "tokens",
-                "amount": u, "remaining": b, "limit": t,
-                "remainingPercent": if t > 0.0 { b / t * 100.0 } else { 0.0 },
-                "resetsAt": Value::Null, "status": r["status"]
-            }));
-        }
+    // 同一模型的多个套餐自动叠加：剩余与总量都求和。
+    // 有效套餐（未停用、未过期）一律建窗口，剩余为 0 也保留 —— 面板才能显示「该模型 0 额度」，
+    // 限制器也才有分模型数据可判；过期的套餐由 plan_enabled 剔除。不输出总额窗口。
+    let plans = merge_plans(data["list"].as_array().map(Vec::as_slice).unwrap_or_default());
+    let mut windows: Vec<Value> = Vec::new();
+    let mut sources: Vec<Value> = Vec::new();
+    let mut total_left = 0.0f64;
+    for p in &plans {
+        let used = (p.limit - p.balance).max(0.0);
+        total_left += p.balance;
+        let label = if p.plans > 1 {
+            format!("{}（{} 个套餐叠加）", p.model, p.plans)
+        } else {
+            p.model.clone()
+        };
+        let percent = if p.limit > 0.0 { p.balance / p.limit * 100.0 } else { 0.0 };
+        // 不写 window 字段：宿主把未知窗口码原样当标题（会显示成 "model"），
+        // 省略后标题回落到 label（模型名），分组仍由 group 承担。
+        windows.push(json!({
+            "label": label, "key": p.model.clone(), "group": "模型额度",
+            "unit": "tokens",
+            "amount": used, "remaining": p.balance, "limit": p.limit,
+            "remainingPercent": percent,
+            "models": json!([p.model.clone()])
+        }));
+        // quotaSources 是宿主「限制器」认的分窗口数据源：id=模型 id，条件里可按模型精确选。
+        sources.push(json!({
+            "id": p.model.clone(), "label": label, "provider": PROVIDER, "channel": "免费额度",
+            "models": json!([p.model.clone()]), "unit": "tokens",
+            "remaining": p.balance, "total": p.limit, "used": used,
+            "remainingPercent": percent,
+            "expiresAt": p.expires_at
+        }));
     }
-    Ok(json!({ "provider": PROVIDER, "unit": "tokens", "plan": "免费额度", "windows": windows }))
+    let mut usage = json!({
+        "provider": PROVIDER, "unit": "tokens", "plan": "免费额度",
+        "windows": windows, "quotaSources": sources
+    });
+    // 宿主「账号主额度·全部模型」只认顶层标量 totalLeft/available：
+    // 各窗口都带 window/group/remainingPercent，锚不到唯一标量，必须显式给合计，
+    // 否则「剩余额度 < 阈值」的条件永远判不出真假，账号不会被限制器跳过。
+    // 4.3.0 起上游直接给官方合计 totalBalance，优先采用；缺失时退回各模型剩余求和。
+    let official_total = data["totalBalance"].as_f64().filter(|v| v.is_finite() && *v >= 0.0);
+    usage["totalLeft"] = json!(official_total.unwrap_or(total_left));
+    Ok(usage)
 }
 
 // ---------------------------------------------------------------- 错误分类
@@ -1093,6 +1132,299 @@ fn http_error(status: u16, body: &Value) -> Error {
         _ => "upstream_error",
     };
     Error::http(mapped, class["message"].as_str().unwrap_or("SCNet 上游错误")).with_code(code)
+}
+
+/// 账号「免费额度」明细：同一模型的多套餐自动叠加（剩余/总量都求和），只认未过期且未停用的套餐。
+#[derive(Clone)]
+struct QuotaPlan {
+    model: String,
+    balance: f64,
+    limit: f64,
+    plans: usize,
+    /// 该模型所有套餐里最晚的到期时间（ms）；0 表示无到期时间。
+    expires_at: i64,
+}
+
+const QUOTA_CACHE_KEY: &str = "scnet-quota-plans-v4";
+const QUOTA_CACHE_SCHEMA: u32 = 4;
+const QUOTA_CACHE_TTL_MS: i64 = 60_000;
+
+/// 单个套餐条目 → (剩余, 总量)。总量优先取 purchaseCount（套餐购买额度），缺失时退回剩余量。
+fn plan_amounts(r: &Value) -> (f64, f64) {
+    let balance = num(&r["balance"]);
+    let purchased = num(&r["purchaseCount"]);
+    let limit = if purchased > 0.0 { purchased } else { balance };
+    (balance, limit.max(balance))
+}
+
+/// 套餐是否有效：`status=disable` 一律剔除；其余（enable / 空）再看到期时间，过期的剔除。
+/// 注意：有效但剩余为 0 的套餐要保留 —— 面板与限制器都要能看到「这个模型没额度了」。
+fn plan_enabled(r: &Value) -> bool {
+    let status = match &r["status"] {
+        Value::String(s) => s.to_ascii_lowercase(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    if status == "disable" {
+        return false;
+    }
+    match plan_expiry(r) {
+        0 => true,
+        at => at > sdk::now(),
+    }
+}
+
+/// 套餐到期时间（ms）：兼容 `expireTime` / `endTime` / `validEndTime`。
+/// 4.3.0 起上游改给 ISO 字符串（如 `2026-12-20T23:59:59`，无时区按北京时间）；旧数值秒/毫秒仍兼容。
+fn plan_expiry(r: &Value) -> i64 {
+    for key in ["expireTime", "endTime", "validEndTime"] {
+        let raw = &r[key];
+        if let Some(value) = raw.as_i64() {
+            if value > 0 {
+                // 秒级时间戳 ~1e9，毫秒级 ~1e12
+                return if value < 100_000_000_000 { value.saturating_mul(1000) } else { value };
+            }
+            continue;
+        }
+        let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        if let Ok(value) = s.parse::<i64>() {
+            if value > 0 {
+                return if value < 100_000_000_000 { value.saturating_mul(1000) } else { value };
+            }
+            continue;
+        }
+        if let Some(ms) = parse_iso_ms(s) {
+            return ms;
+        }
+    }
+    0
+}
+
+/// 解析 `YYYY-MM-DD[T ]HH:MM:SS[.fff][Z|±HH:MM]` → epoch ms；无时区后缀按 UTC+8（上游为北京时间）。
+fn parse_iso_ms(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    if b[10] != b'T' && b[10] != b' ' {
+        return None;
+    }
+    let digits = |from: usize, to: usize| -> Option<i64> {
+        let part = s.get(from..to)?;
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<i64>().ok()
+    };
+    let year = digits(0, 4)?;
+    let month = digits(5, 7)?;
+    let day = digits(8, 10)?;
+    let hour = digits(11, 13)?;
+    let minute = digits(14, 16)?;
+    let second = digits(17, 19)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // 时区后缀：Z=UTC；±HH:MM / ±HHMM 按偏移；缺省 UTC+8
+    let mut offset_sec = 8 * 3600i64;
+    let tail = &s[19..];
+    let tz = tail.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    if tz == "Z" || tz == "z" {
+        offset_sec = 0;
+    } else if let Some(sign) = tz.chars().next().filter(|c| *c == '+' || *c == '-') {
+        let t = &tz[1..];
+        let (oh, om) = if t.len() == 5 && t.as_bytes()[2] == b':' {
+            (t.get(0..2)?.parse::<i64>().ok()?, t.get(3..5)?.parse::<i64>().ok()?)
+        } else if t.len() == 4 {
+            (t.get(0..2)?.parse::<i64>().ok()?, t.get(2..4)?.parse::<i64>().ok()?)
+        } else if t.len() == 2 {
+            (t.parse::<i64>().ok()?, 0)
+        } else {
+            return None;
+        };
+        offset_sec = (oh * 3600 + om * 60) * if sign == '-' { -1 } else { 1 };
+    } else if !tz.is_empty() {
+        return None;
+    }
+    // days_from_civil（Howard Hinnant 算法）：公历 → 距 1970-01-01 的天数
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let utc_sec = days * 86400 + hour * 3600 + minute * 60 + second - offset_sec;
+    Some(utc_sec.saturating_mul(1000))
+}
+
+/// 把上游「套餐×模型」条目叠加成「模型」条目：同模型多套餐剩余/总量各自求和。
+fn merge_plans(list: &[Value]) -> Vec<QuotaPlan> {
+    let mut acc: Vec<QuotaPlan> = Vec::new();
+    for r in list {
+        let model = r["resourceId"].as_str().unwrap_or("").trim();
+        if model.is_empty() || !plan_enabled(r) {
+            continue;
+        }
+        let (balance, limit) = plan_amounts(r);
+        if limit <= 0.0 {
+            continue; // 没有购买量的空套餐
+        }
+        let expiry = plan_expiry(r);
+        match acc.iter_mut().find(|p| p.model == model) {
+            Some(p) => {
+                p.balance += balance;
+                p.limit += limit;
+                p.plans += 1;
+                p.expires_at = p.expires_at.max(expiry);
+            }
+            None => acc.push(QuotaPlan { model: model.to_string(), balance, limit, plans: 1, expires_at: expiry }),
+        }
+    }
+    acc
+}
+
+/// 读额度清单：优先账号作用域缓存（宿主 TTL 60s），未命中再打管理面统计接口。
+/// None 表示无管理面会话（KEY 登录 / 令牌缺失），无法判定。
+fn quota_plans() -> Option<Vec<QuotaPlan>> {
+    if let Ok(snapshot) = state::get(Scope::Account, QUOTA_CACHE_KEY, QUOTA_CACHE_SCHEMA) {
+        if let Some(list) = snapshot.value["plans"].as_array() {
+            let parsed: Vec<QuotaPlan> = list
+                .iter()
+                .filter_map(|p| {
+                    let model = p["model"].as_str()?.to_string();
+                    Some(QuotaPlan {
+                        model,
+                        balance: num(&p["balance"]),
+                        limit: num(&p["limit"]),
+                        plans: p["plans"].as_u64().unwrap_or(1) as usize,
+                        expires_at: p["expiresAt"].as_i64().unwrap_or(0),
+                    })
+                })
+                .collect();
+            if !parsed.is_empty() {
+                return Some(parsed);
+            }
+        }
+    }
+    let mut secret = sdk::account().ok()?["secret"].clone();
+    if secret["login_kind"].as_str() == Some("key") {
+        return None;
+    }
+    if secret["access_token"].as_str().unwrap_or("").is_empty() {
+        return None;
+    }
+    let account_id = secret["account_id"].as_str().unwrap_or("").to_string();
+    if account_id.is_empty() {
+        return None;
+    }
+    let data = mgmt(&mut secret, "POST", STATISTICS, Some(&json!({ "accountId": account_id }))).ok()?;
+    let acc = merge_plans(data["list"].as_array().map(Vec::as_slice).unwrap_or_default());
+    let value = json!({
+        "plans": acc.iter()
+            .map(|p| json!({ "model": p.model, "balance": p.balance, "limit": p.limit, "plans": p.plans, "expiresAt": p.expires_at }))
+            .collect::<Vec<_>>(),
+        "at": sdk::now()
+    });
+    let revision = state::get(Scope::Account, QUOTA_CACHE_KEY, QUOTA_CACHE_SCHEMA)
+        .map(|s| s.revision)
+        .unwrap_or(0);
+    let _ = state::compare_exchange(
+        Scope::Account,
+        QUOTA_CACHE_KEY,
+        QUOTA_CACHE_SCHEMA,
+        revision,
+        value,
+        QUOTA_CACHE_TTL_MS,
+    );
+    Some(acc)
+}
+
+/// 模型命中判定：允许请求名带后缀（如 `SCNet-Max-128k` → `SCNet-Max`），大小写不敏感。
+fn quota_plan_hit<'a>(plans: &'a [QuotaPlan], model: &str) -> Option<&'a QuotaPlan> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    plans.iter().find(|p| {
+        let pm = p.model.to_ascii_lowercase();
+        pm == lower || lower.starts_with(&pm)
+    })
+}
+
+fn plan_available_text(plans: &[QuotaPlan]) -> String {
+    if plans.is_empty() {
+        return "暂无".to_string();
+    }
+    plans
+        .iter()
+        .map(|p| format!("{}(剩 {:.0})", p.model, p.balance))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// 请求前预检（限制器核心）：模型不在免费额度清单 → 直接 402，不下发上游；
+/// 在清单但余额为 0 → 直接 402「额度已用尽」。读不到明细（KEY 登录）时放行，交给 402 兜底。
+fn preflight_quota(model: &str) -> Option<Error> {
+    if model.trim().is_empty() {
+        return None;
+    }
+    let plans = quota_plans()?;
+    if plans.is_empty() {
+        return None;
+    }
+    match quota_plan_hit(&plans, model) {
+        None => Some(
+            Error::http(
+                402,
+                format!(
+                    "模型「{model}」不在本账号的免费额度范围｜当前有额度的模型：{}。请换用免费模型，或到超算互联网控制台为该模型开通额度。",
+                    plan_available_text(&plans)
+                ),
+            )
+            .with_code("quota_exhausted"),
+        ),
+        Some(p) if p.balance <= 0.0 => Some(
+            Error::http(
+                402,
+                format!(
+                    "模型「{model}」的免费额度已用尽（合计 {:.0} tokens 已用完，包含 {} 个套餐）｜额度重置或领取活动券后即可继续。",
+                    p.limit,
+                    p.plans
+                ),
+            )
+            .with_code("quota_exhausted"),
+        ),
+        Some(_) => None,
+    }
+}
+
+/// 402 精准归因：区分「该模型本来就没有免费额度」与「额度已用尽」。
+fn quota_hint_error(model: &str, body: &Value) -> Error {
+    let raw = text(body, &["msg", "message", "error_description"]);
+    let raw = if raw.is_empty() {
+        body["error"]["message"].as_str().unwrap_or("Insufficient Balance").to_string()
+    } else { raw };
+    match quota_plans() {
+        Some(plans) if !model.is_empty() && quota_plan_hit(&plans, model).is_none() => {
+            let avail = plan_available_text(&plans);
+            Error::http(
+                402,
+                format!("{raw}｜模型「{model}」不在当前账号的免费额度范围内（有额度的模型：{avail}）。换用免费模型，或到控制台为该模型开通额度。"),
+            )
+            .with_code("quota_exhausted")
+        }
+        Some(_) => Error::http(
+            402,
+            format!("{raw}｜模型「{model}」的免费额度已用尽，等待额度重置或先领取活动券。"),
+        )
+        .with_code("quota_exhausted"),
+        None => Error::http(
+            402,
+            format!("{raw}｜额度不足（KEY 登录读不到额度明细，请在超算互联网控制台核对该模型是否开通）。"),
+        )
+        .with_code("quota_exhausted"),
+    }
 }
 
 fn error_event(error: &Error) -> Value {
@@ -1257,6 +1589,12 @@ fn conversation(params: &mut Value) -> Result<()> {
         options.insert("include_usage".into(), json!(true));
     }
     let url = join_url(LLM_BASE, "/chat/completions");
+    // 请求前额度预检：模型没有免费额度 / 额度已用尽时直接拒绝，不消耗上游调用。
+    if let Some(model) = body["model"].as_str() {
+        if let Some(error) = preflight_quota(model) {
+            return Err(redact(error, &protected));
+        }
+    }
     let mut response = http::open_timeout("POST", &url, llm_headers(&key, "text/event-stream"), Some(&body), 600_000)
         .map_err(|e| redact(e, &protected))?;
     if !(200..300).contains(&response.status) {
@@ -1264,6 +1602,10 @@ fn conversation(params: &mut Value) -> Result<()> {
         let bytes = response.bytes(1024 * 1024).unwrap_or_default();
         let v: Value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        if status == 402 {
+            let model = body["model"].as_str().unwrap_or("").to_string();
+            return Err(redact(quota_hint_error(&model, &v), &protected));
+        }
         return Err(redact(http_error(status, &v), &protected));
     }
     let content_type = header(&response.headers, "content-type").to_ascii_lowercase();
