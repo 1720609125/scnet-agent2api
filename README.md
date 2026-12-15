@@ -3,7 +3,7 @@
 把 `C:\Program Files\scnet-client\计算服务.exe`（Electron 客户端）的免费模型额度接进 Agent2API。
 Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，可直接在 Agent2API 里导入 ZIP。
 
-- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.4**（当前）　许可：AGPL-3.0-only
+- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.5**（当前）　许可：AGPL-3.0-only
   （包 id 原为 `agent2api-wasm-scnet`；因社区收录清单禁止占用官方前缀 `agent2api-wasm-`，发布版改为现 id；provider id 不变，账号不受影响）
 - 管理面：`https://www.scnet.cn`（`Token:` 头 + 会话 Cookie）
 - 模型面：`https://api.scnet.cn/api/llm/v1`（`Authorization: Bearer <apiKey>`）
@@ -12,12 +12,12 @@ Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，�
 ## 导入
 
 Agent2API → 插件 → 导入本地 ZIP：
-`dist/scnet-agent2api-0.1.4-wasm32-unknown-unknown.zip`
+`dist/scnet-agent2api-0.1.5-wasm32-unknown-unknown.zip`（SHA256 `6c62c2cdba5c425f6e0a6cd677431bff6b42462351f33134d1105d7740abdf16`）
 
 当前包 SHA256：`33149b6530a2d1bb37d61318642d3d5494f4e0ad7e5e63b9236fbac8078dafc7`（308,931 字节）
 （包内 pack.json / wasm.json 均无 BOM、无重复键，严格 JSON 解析通过。）
 
-## 三种登录（与桌面端同协议）
+## 四种登录（与桌面端同协议）
 
 1. **账号密码登录 —— 常驻内联表单，不隐藏**（methodIndex 0，`type: api` + `prompts`）
    - 采用官方范例（astudio / autoclaw / atomcode）的内联表单形状：账号、密码两个输入框**直接显示在登录面板上**，
@@ -46,6 +46,21 @@ Agent2API → 插件 → 导入本地 ZIP：
 3. **KEY 登录**（methodIndex 2，api 表单）
    - 直接填 `sk-…` API Key（管理面「API Key」页或桌面端同款 Activity Key）。
    - 导入时用 `/models` 校验有效性；KEY 登录没有管理面会话，用量/管理面签到不可用（面板会给出提示），对话与设备券签到不受影响。
+
+4. **导入凭据文件**（methodIndex 3，`type: api` + `file` 声明，0.1.5 起）
+   - 登录面板出现「导入凭据文件」页签：可**粘贴凭据 JSON**、**拖拽文件**、**一次多选多个文件**（每个文件建一个账号，宿主按份逐次提交）。
+   - 声明形状（宿主 `effectiveCredentialFile()` 识别）：`file: { field: "credentialJson", accept: ".json,.txt,.info,.bin,.dsh", maxBytes: 262144, binary: false }`；
+     标签按 `payload.locale` 本地化（en / ja / ko / pt-BR / zh-Hant，其余中文）。
+   - 支持的凭据文件形态（依次尝试）：
+     - `{"accessToken":"…"}`（4.3.0 之前的明文桌面登录态）或 `{"desktop_token":"…"}` / 裸令牌文本 → 走桌面登录态，重建 Cookie 会话并补齐 accountId / Activity Key；
+     - `{"api_key":"sk-…"}` / 裸 `sk-…` 文本 → 走 KEY 登录（`/models` 探活）；
+     - Agent2API 导出的账号文件（`{"provider":"scnet","secret":{…}}`）→ 递归取 `accessToken` / `api_key` / `device_serial`，命中哪个走哪条；
+     - 纯文本非 `sk-` 开头 → 按桌面令牌处理。
+   - 明确拒绝的两类（报错文案自带下一步指引）：
+     `{"desktopActiveSession":{"encrypted":"local:…"}}`（4.3.0 加密 config.json，密钥绑定本机 userData 路径，WASM 侧无法解密）→ 提示改用密码 / 验证码 / API Key；
+     桌面端加密 `sessions.json`（`iv`/`tag`/`data` 三字段）同理。
+   - 宿主通道差异（已按宿主源码核对）：单文件提交时文本落在 `authFileContent` → 插件侧收到 `source.kind = "file_text"` + `content`；
+     粘贴与非文件方法落在 `payload.inputs.credentialJson`。两条通道都已覆盖，`credential_text()` 依次探测。
 
 附加通道：`account.normalize` 也接受 `desktop_token`（桌面端登录态 accessToken），
 走 `/ac/api/auth/loginDesktopClientByToken.action` 重建 Cookie 会话后自动补齐 accountId / groupId / Activity Key，
@@ -85,6 +100,18 @@ blob = iv[12] + authTag[16] + 密文）；`smoke-test.mjs` 已内置解密取 to
 - 对话请求自动补 `stream_options.include_usage`，SSE 末尾 usage 帧含 `prompt_tokens / completion_tokens / prompt_tokens_details.cached_tokens`，
   面板据此可算 TTFT 与 tokens/s（cached_tokens 即 prompt 缓存命中数）。
 - 上游 gzip/deflate/**brotli** 响应由插件自解（整包与 SSE 流式两条路径），响应头不区分大小写取值，头缺失时按魔数兜底。
+
+## 0.1.5：新增「导入凭据文件」登录方式
+
+登录面板新增第 4 个页签（methodIndex 3），与客户端内置 provider 同形：粘贴 / 拖拽 / 多选文件，
+每个文件建一个可独立转发、可自动续期的账号。
+
+- 支持 accessToken（桌面登录态）、`sk-…` API Key、Agent2API 导出账号文件、以及以上形态的批量多文件导入；
+  解析逻辑 `credential_import()` 递归取字段（`accessToken` / `access_token` / `desktop_token` / `api_key` / `device_serial`），同层优先、最多 6 层。
+- 明确拒绝并给出指引：4.3.0 加密 `config.json`（`desktopActiveSession`）与桌面端加密 `sessions.json`（`iv`/`tag`/`data`）。
+- 原有三种登录方式（密码 / 验证码 / KEY）的形状与顺序都没动，仅新增 `file` 声明。
+- 离线回归 `test-credential-import.mjs`：21 项断言（页签声明、三语言标签、四种凭据形态、批量、5 类错误分支）全 PASS；
+  真机冒烟 `smoke-test.mjs` 全绿（`auth.methods` 输出 4 个方式，第 4 个为「导入凭据文件」）。
 
 ## 0.1.4：客户端指纹升 4.3.0 + 新协议兼容（ISO 到期时间 / 官方合计）
 
@@ -194,6 +221,8 @@ node sms-probe.mjs <手机号>
 node smoke-test.mjs
 # usage 形状离线验证（宿主 http 打桩 + 真实 wasm）：部分零 / 全零 / ISO 到期
 node test-usage-mock.mjs [zero|iso]
+# 凭据文件导入专项（页签声明 / 本地化标签 / 四种凭据形态 / 错误分支）
+node test-credential-import.mjs
 ```
 
 冒烟通过项（2026-12-08 全绿）：init/ping、login_methods 三入口形状、normalize（desktop_token 与 KEY 双路径）、
