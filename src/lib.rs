@@ -92,7 +92,18 @@ fn metadata() -> Value {
     })
 }
 
-fn auth_methods() -> Value {
+fn file_label(locale: &str) -> &'static str {
+    match locale {
+        "en" => "Import credential file",
+        "ja" => "認証ファイルを取り込む",
+        "ko" => "인증 파일 가져오기",
+        "pt-BR" => "Importar arquivo de credenciais",
+        "zh-Hant" => "匯入憑據檔案",
+        _ => "导入凭据文件",
+    }
+}
+
+fn auth_methods(locale: &str) -> Value {
     json!({ "methods": [
         { "methodIndex": 0, "type": "api", "label": "账号密码登录",
             "prompts": [
@@ -113,7 +124,16 @@ fn auth_methods() -> Value {
                 { "key": "api_key", "type": "text", "label": "LLM API Key", "secret": true },
                 { "key": "device_serial", "type": "text", "label": "设备序列号（可选，领设备活动券）", "optional": true }
             ],
-            "instructions": "粘贴控制台「LLM API Key」页的 sk-… 密钥即可对话；免费额度模型为 GLM-5.3-Flash / SCNet-Max。KEY 登录无管理面会话，不显示额度卡。" }
+            "instructions": "粘贴控制台「LLM API Key」页的 sk-… 密钥即可对话；免费额度模型为 GLM-5.3-Flash / SCNet-Max。KEY 登录无管理面会话，不显示额度卡。" },
+        // 宿主把带 file 声明的 api 方法渲染成「导入凭据文件」页：可粘贴、拖拽或一次选多个文件，
+        // 每个文件建一个账号（单文件文本走 authFileContent，多文件由宿主按份提交）。
+        { "methodIndex": 3, "type": "api", "label": file_label(locale),
+            "file": { "field": "credentialJson", "accept": ".json,.txt,.info,.bin,.dsh", "maxBytes": 262144, "binary": false },
+            "prompts": [{
+                "key": "credentialJson", "type": "text", "label": "凭据 JSON",
+                "placeholder": "{\"accessToken\":\"…\"} 或 {\"api_key\":\"sk-…\"}"
+            }],
+            "instructions": "选择或粘贴 SCNet 凭据文件即可导入账号：支持 accessToken（桌面端登录态）、API Key（sk-…）及 Agent2API 导出的账号文件，支持多选批量导入；含完整登录信息时自动续期。" }
     ] })
 }
 
@@ -761,37 +781,148 @@ fn normalize(params: &Value) -> Result<Value> {
     if !username.is_empty() && inputs.get("password").is_some() {
         return password_login(&username, &password);
     }
+    // 凭据文件 / 粘贴 JSON：把 accessToken、API Key 从任意常见形状里挑出来
+    let raw_credential = credential_text(params, inputs);
+    if !raw_credential.is_empty() {
+        return credential_import(&raw_credential);
+    }
     let api_key = text(secret_in, &["api_key", "apiKey", "key"]);
     if !api_key.is_empty() {
-        if !api_key.starts_with("sk-") || api_key.len() > 512 {
-            return Err(Error::http(400, "API Key 形态无效（应为 sk-… ）"));
-        }
-        let resp = http::open_raw_timeout("GET", &join_url(LLM_BASE, "/models"),
-            llm_headers(&api_key, "application/json"), None, 30_000)?;
-        if resp.status == 401 || resp.status == 403 {
-            return Err(Error::http(401, "API Key 无效或已禁用").with_code("login_required"));
-        }
-        if !(200..300).contains(&resp.status) {
-            return Err(Error::http(502, format!("SCNet 模型接口 HTTP {}", resp.status)));
-        }
-        let mut secret = new_secret("key");
-        secret["api_key"] = json!(api_key);
-        secret["device_serial"] = json!(text(secret_in, &["device_serial"]));
-        return account_json(&secret);
+        return login_with_key(&api_key, &text(secret_in, &["device_serial"]));
     }
     let desktop_token = text(secret_in, &["desktop_token", "accessToken", "access_token"]);
     if !desktop_token.is_empty() {
-        let form = format!("desktopToken={}&sensors_anon_id=", form_encode(&desktop_token));
-        let (v, resp) = auth_form(LOGIN_TOKEN, &form, "")?;
-        login_code_ok(&v)?;
-        let mut secret = new_secret("desktop");
-        feed_cookies(&mut secret, &resp);
-        let token = text(&v["data"], &["token", "accessToken"]);
-        secret["access_token"] = json!(if token.is_empty() { desktop_token.clone() } else { token });
-        enrich_session(&mut secret)?;
-        return account_json(&secret);
+        return login_with_desktop(&desktop_token);
     }
     Err(Error::http(400, "请提供 API Key，或使用账号密码 / 验证码登录"))
+}
+
+/// API Key 登录：先用 /models 探活，再落 secret（KEY 无管理面会话）。
+fn login_with_key(api_key: &str, serial: &str) -> Result<Value> {
+    if !api_key.starts_with("sk-") || api_key.len() > 512 {
+        return Err(Error::http(400, "API Key 形态无效（应为 sk-… ）"));
+    }
+    let resp = http::open_raw_timeout("GET", &join_url(LLM_BASE, "/models"),
+        llm_headers(api_key, "application/json"), None, 30_000)?;
+    if resp.status == 401 || resp.status == 403 {
+        return Err(Error::http(401, "API Key 无效或已禁用").with_code("login_required"));
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(Error::http(502, format!("SCNet 模型接口 HTTP {}", resp.status)));
+    }
+    let mut secret = new_secret("key");
+    secret["api_key"] = json!(api_key);
+    secret["device_serial"] = json!(serial);
+    account_json(&secret)
+}
+
+/// 桌面端登录态（accessToken）登录：重建 Cookie 会话后补齐 accountId / 组 / Activity Key。
+fn login_with_desktop(desktop_token: &str) -> Result<Value> {
+    let form = format!("desktopToken={}&sensors_anon_id=", form_encode(desktop_token));
+    let (v, resp) = auth_form(LOGIN_TOKEN, &form, "")?;
+    login_code_ok(&v)?;
+    let mut secret = new_secret("desktop");
+    feed_cookies(&mut secret, &resp);
+    let token = text(&v["data"], &["token", "accessToken"]);
+    secret["access_token"] = json!(if token.is_empty() { desktop_token.to_string() } else { token });
+    enrich_session(&mut secret)?;
+    account_json(&secret)
+}
+
+// ---------------------------------------------------------------- 凭据文件导入
+
+/// 取凭据文本：宿主「导入凭据文件」单文件走 `authFileContent`，多文件按份逐次提交；
+/// 粘贴或非 file 声明方法则落在 `inputs.credentialJson`。
+fn credential_text(params: &Value, inputs: &Value) -> String {
+    for candidate in [
+        &params["authFileContent"],
+        &params["payload"]["authFileContent"],
+        &params["source"]["content"],
+        &params["source"]["payload"]["credentialJson"],
+        &params["source"]["payload"]["credentialText"],
+        &params["source"]["payload"]["credential"],
+        &params["source"]["payload"]["credentials"],
+        &inputs["credentialJson"],
+        &inputs["credentialText"],
+        &inputs["credential"],
+        &inputs["credentials"],
+    ] {
+        if let Some(value) = candidate.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return value.to_string();
+        }
+    }
+    String::new()
+}
+
+/// 递归找第一个非空的字符串字段（同层优先，再逐层深入）。
+fn pick_str(value: &Value, keys: &[&str], depth: usize) -> String {
+    if depth > 6 {
+        return String::new();
+    }
+    if let Some(obj) = value.as_object() {
+        for key in keys {
+            if let Some(found) = obj.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return found.to_string();
+            }
+        }
+        for (_, child) in obj {
+            if child.is_object() || child.is_array() {
+                let found = pick_str(child, keys, depth + 1);
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+        }
+    } else if let Some(items) = value.as_array() {
+        for child in items {
+            let found = pick_str(child, keys, depth + 1);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    String::new()
+}
+
+/// 凭据文件解析：JSON（含 Agent2API 账号导出、会话文件）或纯文本令牌。
+fn credential_import(raw: &str) -> Result<Value> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(Error::http(400, "凭据内容为空"));
+    }
+    if trimmed.contains("desktopActiveSession") {
+        return Err(Error::http(400,
+            "这是 4.3.0 桌面端加密后的 config.json（AES-256-GCM，密钥绑定本机路径），插件无法解密；请改用账号密码 / 验证码 / API Key"));
+    }
+    let parsed = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        Some(serde_json::from_str::<Value>(trimmed)
+            .map_err(|_| Error::http(400, "凭据 JSON 格式无效"))?)
+    } else {
+        None
+    };
+    let (token, key, serial) = match &parsed {
+        Some(v) => (
+            pick_str(v, &["accessToken", "access_token", "desktop_token", "desktopToken", "token"], 0),
+            pick_str(v, &["api_key", "apiKey", "llm_api_key", "llmApiKey"], 0),
+            pick_str(v, &["device_serial", "deviceSerial", "serial"], 0),
+        ),
+        None => (String::new(), String::new(), String::new()),
+    };
+    if !key.is_empty() {
+        return login_with_key(&key, &serial);
+    }
+    if !token.is_empty() {
+        return login_with_desktop(&token);
+    }
+    if parsed.is_none() {
+        // 纯文本：sk- 当 API Key，其余按桌面登录态处理
+        return if trimmed.starts_with("sk-") {
+            login_with_key(trimmed, "")
+        } else {
+            login_with_desktop(trimmed)
+        };
+    }
+    Err(Error::http(400, "凭据 JSON 里找不到 accessToken / access_token / api_key，请确认是 SCNet 登录凭据"))
 }
 
 // ---------------------------------------------------------------- 活动自动领取（签到）
@@ -1673,7 +1804,8 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
         "init" => Ok(json!([metadata()])),
         "ping" => Ok(json!(true)),
         "provider.info" => Ok(metadata()),
-        "admin.action" if params["action"] == "auth.methods" => Ok(auth_methods()),
+        "admin.action" if params["action"] == "auth.methods" => Ok(auth_methods(
+            params["payload"]["locale"].as_str().unwrap_or("zh-CN"))),
         "admin.action" if params["action"] == "quota.sources" => Ok(json!([])),
         // 宿主短信走 admin.action 受控任务入口（payload 内才是 sms::Request）
         "admin.action" if params["action"] == sms::SEND => sms_send(&params["payload"]),
