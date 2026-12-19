@@ -192,6 +192,21 @@ res = okCall('account.normalize', {
 check(res.secret?.api_key === 'sk-second', '批量第 2 份未生效');
 console.log('[PASS] 多文件逐份导入（第 2 份 authFileContent）');
 
+// ---------- 5b. 常驻表单（issue #1）：Agent2API 3.6.9 的 NormalizeInput 形状 ----------
+const hostForm = { provider: 'scnet', methodIndex: 2, inputs: { api_key: 'sk-host-form', device_serial: 'SN-77' } };
+res = okCall('account.normalize', { name: '我的 Key', source: { kind: 'manual', payload: hostForm } });
+check(res.secret?.api_key === 'sk-host-form', 'issue#1: source.payload.inputs.api_key 未识别');
+check(res.secret?.device_serial === 'SN-77', 'issue#1: device_serial 未识别');
+res = okCall('account.normalize', { inputs: { apiKey: 'sk-top-inputs' } });
+check(res.secret?.api_key === 'sk-top-inputs', '顶层 inputs.apiKey 未识别');
+res = okCall('account.normalize', { source: { kind: 'manual', payload: { api_key: 'sk-flat' } } });
+check(res.secret?.api_key === 'sk-flat', '平铺 payload.api_key 未识别');
+res = okCall('account.normalize', { secret: { api_key: 'sk-legacy-secret' } });
+check(res.secret?.api_key === 'sk-legacy-secret', '旧信封 secret.api_key 回归');
+res = okCall('account.normalize', { source: { kind: 'manual', payload: { inputs: { desktop_token: 'dt-inputs' } } } });
+check(res.secret?.access_token === 'tk-mock', 'inputs.desktop_token 未走桌面登录');
+console.log('[PASS] issue #1：KEY 表单经 source.payload.inputs 正常落库（含 device_serial）；顶层/平铺/旧信封/desktop_token 均可用');
+
 // ---------- 6. 错误分支 ----------
 expectError('加密 config.json', 'account.normalize',
   { source: { kind: 'file_text', content: '{"desktopActiveSession":{"encrypted":"local:xxx"}}' } },
