@@ -3,7 +3,7 @@
 把 `C:\Program Files\scnet-client\计算服务.exe`（Electron 客户端）的免费模型额度接进 Agent2API。
 Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，可直接在 Agent2API 里导入 ZIP。
 
-- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.5**（当前）　许可：AGPL-3.0-only
+- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.6**（当前）　许可：AGPL-3.0-only
   （包 id 原为 `agent2api-wasm-scnet`；因社区收录清单禁止占用官方前缀 `agent2api-wasm-`，发布版改为现 id；provider id 不变，账号不受影响）
 - 管理面：`https://www.scnet.cn`（`Token:` 头 + 会话 Cookie）
 - 模型面：`https://api.scnet.cn/api/llm/v1`（`Authorization: Bearer <apiKey>`）
@@ -12,7 +12,7 @@ Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，�
 ## 导入
 
 Agent2API → 插件 → 导入本地 ZIP：
-`dist/scnet-agent2api-0.1.5-wasm32-unknown-unknown.zip`（SHA256 `6c62c2cdba5c425f6e0a6cd677431bff6b42462351f33134d1105d7740abdf16`）
+`dist/scnet-agent2api-0.1.6-wasm32-unknown-unknown.zip`（SHA256 `7d6b68ff77a453398bae92b7d91d7e49229ef738ad07f6daec4822f779b1915e`）
 
 当前包 SHA256：`33149b6530a2d1bb37d61318642d3d5494f4e0ad7e5e63b9236fbac8078dafc7`（308,931 字节）
 （包内 pack.json / wasm.json 均无 BOM、无重复键，严格 JSON 解析通过。）
@@ -101,6 +101,21 @@ blob = iv[12] + authTag[16] + 密文）；`smoke-test.mjs` 已内置解密取 to
   面板据此可算 TTFT 与 tokens/s（cached_tokens 即 prompt 缓存命中数）。
 - 上游 gzip/deflate/**brotli** 响应由插件自解（整包与 SSE 流式两条路径），响应头不区分大小写取值，头缺失时按魔数兜底。
 
+## 0.1.6：修复 KEY 登录恒报「请提供 API Key」（issue #1）
+
+问题：Agent2API 3.6.9 的 `account.normalize` 传 `NormalizeInput { source: { kind: "manual", payload: <整份表单> } }`，
+表单字段在 `source.payload.inputs`；而 `api_key` / `device_serial` / `desktop_token` 只从 `secret` / `payload.secret` / `pluginSecret` 信封读，
+拿到空值后直接报「请提供 API Key」（密码登录走 `inputs` 所以不受影响）。
+
+修复：新增 `field()` 取值优先级 `inputs`（`source.payload.inputs` → `payload.inputs` → 顶层 `inputs`）→ 旧信封 `secret_in`
+→ `source.payload` 平铺 → `payload` 平铺 → 顶层；`api_key`（含 `apiKey`/`key`/`llm_api_key`/`llmApiKey`）、
+`device_serial`、`desktop_token`（含 `desktopToken`/`accessToken`/`access_token`）三组字段同修，旧信封兼容不变。
+
+- 离线回归 `test-credential-import.mjs` 扩到 27 项断言：新增 3.6.9 真实表单形状（`source.payload.inputs`）、顶层 `inputs.apiKey`、
+  平铺 `payload.api_key`、旧信封 `secret.api_key` 回归、`inputs.desktop_token`。
+- `smoke-test.mjs` 新增 `A2A_FORCE_KEY=1`（桌面会话过期时改用客户端 KEY 跑真链路）；KEY 模式自动跳过依赖管理面 `usage.windows` 的预检用例。
+- 真机 KEY 冒烟通过：32 模型 → 签到幂等 skipped → SCNet-Max 流式 200 + usage 帧 → 402 归类 → 4 个登录方式。
+
 ## 0.1.5：新增「导入凭据文件」登录方式
 
 登录面板新增第 4 个页签（methodIndex 3），与客户端内置 provider 同形：粘贴 / 拖拽 / 多选文件，
@@ -110,7 +125,7 @@ blob = iv[12] + authTag[16] + 密文）；`smoke-test.mjs` 已内置解密取 to
   解析逻辑 `credential_import()` 递归取字段（`accessToken` / `access_token` / `desktop_token` / `api_key` / `device_serial`），同层优先、最多 6 层。
 - 明确拒绝并给出指引：4.3.0 加密 `config.json`（`desktopActiveSession`）与桌面端加密 `sessions.json`（`iv`/`tag`/`data`）。
 - 原有三种登录方式（密码 / 验证码 / KEY）的形状与顺序都没动，仅新增 `file` 声明。
-- 离线回归 `test-credential-import.mjs`：21 项断言（页签声明、三语言标签、四种凭据形态、批量、5 类错误分支）全 PASS；
+- 离线回归 `test-credential-import.mjs`：27 项断言（页签声明、三语言标签、四种凭据形态、批量、issue #1 表单形状、5 类错误分支）全 PASS；
   真机冒烟 `smoke-test.mjs` 全绿（`auth.methods` 输出 4 个方式，第 4 个为「导入凭据文件」）。
 
 ## 0.1.4：客户端指纹升 4.3.0 + 新协议兼容（ISO 到期时间 / 官方合计）
