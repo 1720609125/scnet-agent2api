@@ -146,6 +146,10 @@ fn text(value: &Value, keys: &[&str]) -> String {
         .to_string()
 }
 
+fn non_empty(list: &[String]) -> String {
+    list.iter().find(|s| !s.trim().is_empty()).cloned().unwrap_or_default()
+}
+
 fn tail(value: &str) -> String {
     value.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect()
 }
@@ -786,11 +790,23 @@ fn normalize(params: &Value) -> Result<Value> {
     if !raw_credential.is_empty() {
         return credential_import(&raw_credential);
     }
-    let api_key = text(secret_in, &["api_key", "apiKey", "key"]);
+    // 常驻表单（KEY 登录等）宿主把字段放在 inputs 里（source.payload.inputs / payload.inputs / 顶层 inputs），
+    // 兼容旧信封 secret / payload.secret / pluginSecret 与顶层平铺字段（issue #1：API Key 只读 secret_in 导致 KEY 登录恒报缺 Key）。
+    let field = |keys: &[&str]| -> String {
+        non_empty(&[
+            text(inputs, keys),
+            text(secret_in, keys),
+            text(&params["source"]["payload"], keys),
+            text(&params["payload"], keys),
+            text(params, keys),
+        ])
+    };
+    let api_key = field(&["api_key", "apiKey", "key", "llm_api_key", "llmApiKey"]);
     if !api_key.is_empty() {
-        return login_with_key(&api_key, &text(secret_in, &["device_serial"]));
+        let serial = field(&["device_serial", "deviceSerial", "serial"]);
+        return login_with_key(&api_key, &serial);
     }
-    let desktop_token = text(secret_in, &["desktop_token", "accessToken", "access_token"]);
+    let desktop_token = field(&["desktop_token", "desktopToken", "accessToken", "access_token"]);
     if !desktop_token.is_empty() {
         return login_with_desktop(&desktop_token);
     }
