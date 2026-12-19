@@ -209,7 +209,9 @@ if ((process.env.A2A_SMS_MODE || '') === 'verify') {
   process.exit(0);
 }
 
-const normalized = desktopToken
+const useKey = process.env.A2A_FORCE_KEY === '1' && clientKey;
+if (useKey) console.log('[cred] A2A_FORCE_KEY=1 → 跳过已过期的桌面会话，改用客户端 KEY 跑链路');
+const normalized = desktopToken && !useKey
   ? callPlugin('account.normalize', { secret: { desktop_token: desktopToken } })
   : callPlugin('account.normalize', { secret: { api_key: clientKey, device_serial: serial } });
 console.log('[normalize] identity:', normalized.identity, '| 展示名:', normalized.public.name, '| KEY:', mask(normalized.secret.api_key));
@@ -311,7 +313,9 @@ const quotaModels = (usage.windows || [])
 console.log('[preflight] 有额度模型:', quotaModels.join(' / ') || '(无)');
 const blockedModel = ids.find((m) => !quotaModels.some((q) => m.toLowerCase().startsWith(q.toLowerCase())));
 let blocked = null;
-if (blockedModel) {
+if (useKey || !(usage.windows || []).length) {
+  console.log('[preflight] KEY 登录无管理面额度窗口，跳过「无额度模型预检」用例（该用例靠 desktop 会话的 usage.windows 驱动）');
+} else if (blockedModel) {
   try {
     callPlugin('conversation', { body: { model: blockedModel, messages: [{ role: 'user', content: 'hi' }] } });
   } catch (e) {
