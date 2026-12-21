@@ -44,7 +44,7 @@ const COUPON_STATUS: &str = "/acx/market/coupon/redeem-status";
 /// 桌面端设备活动券的 AES-128-ECB 固定密钥（crypto-js Utf8.parse）。
 const COUPON_AES_KEY: &[u8; 16] = b"1234567890abcdef";
 /// 桌面端 package.json / scnetBuild.version（请求头 version 字段同源）。
-const CLIENT_VERSION: &str = "4.3.0";
+const CLIENT_VERSION: &str = "4.4.0";
 
 /// 桌面端内置的登录密码 RSA 公钥（SPKI DER，512-bit，PKCS#1 v1.5 填充）。
 const RSA_SPKI: &str = "MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBALaXEnbjI6fjy+t9W9AiO/KS0q+b/OZFS+7ykinLbiriUx9P8BcuuHnVbXNiZp5jW70eVGBtX4DhGUPzJa1YT/8CAwEAAQ==";
