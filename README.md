@@ -3,7 +3,7 @@
 把 `C:\Program Files\scnet-client\计算服务.exe`（Electron 客户端）的免费模型额度接进 Agent2API。
 Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，可直接在 Agent2API 里导入 ZIP。
 
-- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.6**（当前）　许可：AGPL-3.0-only
+- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.7**（当前）　许可：AGPL-3.0-only
   （包 id 原为 `agent2api-wasm-scnet`；因社区收录清单禁止占用官方前缀 `agent2api-wasm-`，发布版改为现 id；provider id 不变，账号不受影响）
 - 管理面：`https://www.scnet.cn`（`Token:` 头 + 会话 Cookie）
 - 模型面：`https://api.scnet.cn/api/llm/v1`（`Authorization: Bearer <apiKey>`）
@@ -12,9 +12,7 @@ Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，�
 ## 导入
 
 Agent2API → 插件 → 导入本地 ZIP：
-`dist/scnet-agent2api-0.1.6-wasm32-unknown-unknown.zip`（SHA256 `7d6b68ff77a453398bae92b7d91d7e49229ef738ad07f6daec4822f779b1915e`）
-
-当前包 SHA256：`33149b6530a2d1bb37d61318642d3d5494f4e0ad7e5e63b9236fbac8078dafc7`（308,931 字节）
+`dist/scnet-agent2api-0.1.7-wasm32-unknown-unknown.zip`（313,241 字节，SHA256 `81185648a06d1fc56d329f23af9bd649d381dd8735c146b77dee4e39c320d2a6`）
 （包内 pack.json / wasm.json 均无 BOM、无重复键，严格 JSON 解析通过。）
 
 ## 四种登录（与桌面端同协议）
@@ -30,7 +28,7 @@ Agent2API → 插件 → 导入本地 ZIP：
    - 校验 `/ac/api/auth/loginDesktopClientByPhoneCode.action{messageCode,…}`，**必须带上发码那一步的 Set-Cookie**（插件用登录态快照保存 Cookie jar）。
    - 宿主受控任务入口 `admin.action`（action=`login.sms.send` / `login.sms.verify`，参数在 `payload`）与顶层方法同时支持；结果写墓碑，迟到查询幂等重放。
    - **服务端已恢复，根因是客户端版本校验**：发码/登录请求的 `User-Agent` 必须是 `scnet-client/<客户端版本>`，
-     旧版号（4.1.2）会被服务端直接判 `1016 sending message code failed`。0.1.2 起与常量 `CLIENT_VERSION` 同源（0.1.4 起为 **4.3.0**），
+     旧版号（4.1.2）会被服务端直接判 `1016 sending message code failed`。0.1.2 起与常量 `CLIENT_VERSION` 同源（0.1.7 起为 **4.4.0**），
      发码请求头也只保留 `content-type` + `User-Agent`（实测多加 `source/version/accept` 反而 1016）。
      4.3.0 实测服务端版本闸已放开（4.2.3 / 4.3.0 / 无版本 UA 均走到凭证校验），指纹仍跟随最新客户端。
    - 实测（2026-12-09，真实绑定手机号）：`UA scnet-client/4.2.3` → `code=0 success`、短信到达并返回 ticket；
@@ -100,6 +98,22 @@ blob = iv[12] + authTag[16] + 密文）；`smoke-test.mjs` 已内置解密取 to
 - 对话请求自动补 `stream_options.include_usage`，SSE 末尾 usage 帧含 `prompt_tokens / completion_tokens / prompt_tokens_details.cached_tokens`，
   面板据此可算 TTFT 与 tokens/s（cached_tokens 即 prompt 缓存命中数）。
 - 上游 gzip/deflate/**brotli** 响应由插件自解（整包与 SSE 流式两条路径），响应头不区分大小写取值，头缺失时按魔数兜底。
+
+## 0.1.7：客户端指纹升 4.4.0（协议未变）
+
+桌面端 4.4.0（commit `372988c`）升级后逐项核对 `app.asar`（主进程 + 渲染层）并用真机冒烟验证：**协议零变化**。
+- 未变：登录/短信/Token 四个 `/ac/api/auth/*` 端点与表单字段、`/acx/user/users/current-user-info?includeToken=true&refresh=true`、
+  `/acx/user/users/cluster-user-detail`、API Key 四个 `/acx/llm/api-key/*` 端点与 `scnet-client-member-{userId}` 命名、
+  额度统计 `/acx/charge/account/llmapi/resource/list/statistics`、活动/券 `/acx/operation/market/activity/published/list`、
+  `/acx/market/coupon/claim-and-redeem`、`/acx/market/coupon/activity/redeem`、`/acx/market/coupon/redeem-status`、
+  设备券活动码 `2kFHnfgb` / `4BORvkfC` 与 AES-128-ECB 密钥 `1234567890abcdef`、桌面会话加密 `desktop-account/local-v1`（AES-256-GCM）、
+  管理面请求头 `source: Electron` + `version: app.getVersion()`、模型面 `https://api.scnet.cn/api/llm/v1/`（Bearer KEY，OpenAI 兼容）。
+- 唯一变化：客户端版本号 4.3.0 → **4.4.0**（4.4.0 发布说明为「智能 UI 上线」，未提协议改动）。
+  `CLIENT_VERSION` 跟进到 `4.4.0`（`version` 请求头与表单 `User-Agent: scnet-client/4.4.0` 同源），其余代码零改动。
+- 实测：0.1.6（指纹 4.3.0）旧包当前仍能跑通（服务端版本闸未收紧）；0.1.7（指纹 4.4.0）真机冒烟全绿：
+  桌面会话解密登录 → 32 模型 → 2 个额度窗口（SCNet-Max 7 套餐叠加剩 178,635,983；GLM-5.3-Flash 剩 0 保留）→
+  签到幂等 skipped → SCNet-Max 流式 200 + usage 帧 → GLM-5.4 预检拦截 → 402 归类 → 4 个登录方式。
+  离线回归 `test-credential-import.mjs`（27 项）与 `test-usage-mock.mjs [partial|zero|iso]` 全 PASS。
 
 ## 0.1.6：修复 KEY 登录恒报「请提供 API Key」（issue #1）
 
@@ -211,13 +225,13 @@ KEY 登录读不到明细时给保守提示。"本来没额度"与"额度用完"
 4. **pack.json 无 BOM**：build.ps1 打包前字节级 BOM 防护，宿主严格 JSON 解析通过（"格式无效或存在重复字段"已修）。
 5. **登录状态机墓碑化**：submit 后写 `done`/`failed` 墓碑（120s），宿主迟到 poll 幂等重放真实结果，不再误报"登录已过期或取消"。
 6. **签到宿主入口对齐**：`checkin.claim` / `claim.status`，官方报告形状 `{outcome,message,credit,streak,retryAt}`。
-7. **请求头与桌面端对齐**：`source: Electron`、`version: 4.3.0`（0.1.4 起）、`Accept-Encoding` 含 `br`、表单 `charset=UTF-8`；
-   短信发码按参考实现最小头口径（仅 form + `User-Agent: scnet-client/4.1.2`）。
+7. **请求头与桌面端对齐**：`source: Electron`、`version: 4.4.0`（0.1.7 起）、`Accept-Encoding` 含 `br`、表单 `charset=UTF-8`；
+   短信发码按参考实现最小头口径（仅 form + `User-Agent: scnet-client/<CLIENT_VERSION>`）。
 
 ## 发布与收录
 
-- **GitHub Release**：`v0.1.4`（当前，正式非 prerelease）附 `scnet-agent2api-0.1.4-wasm32-unknown-unknown.zip` 与同名 `.sha256`；历史版本保留为回滚点（原包不动）。
-- **Gitee Release**：`v0.1.4` 已同步（`agentmax/scnet-agent2api`）。
+- **GitHub Release**：`v0.1.6`（当前已发布，正式非 prerelease）附 `scnet-agent2api-0.1.6-wasm32-unknown-unknown.zip` 与同名 `.sha256`；历史版本保留为回滚点（原包不动）。
+- **Gitee Release**：`v0.1.6` 已同步（`agentmax/scnet-agent2api`）。
 - **自定义插件源（已上线）**：Agent2API → 插件 → 插件设置 → 插件源，填
   `https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json`
   （schemaVersion 2，含本插件与 WorkSwarm 插件；catalog 内版本与资产随新版更新）。
@@ -264,5 +278,5 @@ pwsh -File build.ps1 -SdkPath <Agent2Providers\wasm\sdk 本地路径>
 - `pack.json` / `wasm.json`　插件清单与能力/origin 声明
 - `assets/scnet.png|svg`　图标（提取自计算服务.exe）
 - `probe-scnet.mjs` / `check-activity.mjs` / `sms-probe.mjs` / `smoke-test.mjs`　真机验证脚本
-- `dist/`　wasm 与可导入 ZIP（当前 0.1.4；旧版包留在 Release 里，不进仓）
+- `dist/`　wasm 与可导入 ZIP（当前 0.1.7；旧版包留在 Release 里，不进仓）
 
