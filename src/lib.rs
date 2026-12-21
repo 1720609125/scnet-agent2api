@@ -78,6 +78,7 @@ fn metadata() -> Value {
         "order": 1,
         "capabilities": {
             "chat": true, "stateful": false, "refresh": true, "model_refresh": true,
+            "refresh_uses_account": true,
             "usage": true, "checkin": true, "claims": false, "web_login": true
         },
         "checkin": { "daily": true, "modes": ["checkin"],
