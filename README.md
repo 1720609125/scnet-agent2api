@@ -3,7 +3,7 @@
 把 `C:\Program Files\scnet-client\计算服务.exe`（Electron 客户端）的免费模型额度接进 Agent2API。
 Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，可直接在 Agent2API 里导入 ZIP。
 
-- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.7**（当前）　许可：AGPL-3.0-only
+- 插件 ID：`scnet-agent2api`　provider：`scnet`　版本：**0.1.8**（当前）　许可：AGPL-3.0-only
   （包 id 原为 `agent2api-wasm-scnet`；因社区收录清单禁止占用官方前缀 `agent2api-wasm-`，发布版改为现 id；provider id 不变，账号不受影响）
 - 管理面：`https://www.scnet.cn`（`Token:` 头 + 会话 Cookie）
 - 模型面：`https://api.scnet.cn/api/llm/v1`（`Authorization: Bearer <apiKey>`）
@@ -12,7 +12,7 @@ Rust → WASM（`wasm32-unknown-unknown`），标准 Provider Plugin ABI v1，�
 ## 导入
 
 Agent2API → 插件 → 导入本地 ZIP：
-`dist/scnet-agent2api-0.1.7-wasm32-unknown-unknown.zip`（313,241 字节，SHA256 `81185648a06d1fc56d329f23af9bd649d381dd8735c146b77dee4e39c320d2a6`）
+`dist/scnet-agent2api-0.1.8-wasm32-unknown-unknown.zip`（313,314 字节，SHA256 `fc2aff1a38999c9fb5eb67fe67498a76d83ff185462a44947a5fa859382501e8`）
 （包内 pack.json / wasm.json 均无 BOM、无重复键，严格 JSON 解析通过。）
 
 ## 四种登录（与桌面端同协议）
@@ -98,6 +98,12 @@ blob = iv[12] + authTag[16] + 密文）；`smoke-test.mjs` 已内置解密取 to
 - 对话请求自动补 `stream_options.include_usage`，SSE 末尾 usage 帧含 `prompt_tokens / completion_tokens / prompt_tokens_details.cached_tokens`，
   面板据此可算 TTFT 与 tokens/s（cached_tokens 即 prompt 缓存命中数）。
 - 上游 gzip/deflate/**brotli** 响应由插件自解（整包与 SSE 流式两条路径），响应头不区分大小写取值，头缺失时按魔数兜底。
+
+## 0.1.8：metadata 显式声明 `refresh_uses_account: true`
+
+- 在 `metadata().capabilities` 中显式加上 `"refresh_uses_account": true`（此前省略该字段，靠宿主契约库 `agent2api-provider-protocol` 的 `#[serde(default = "yes")]` 兜底为 true；显式声明避免依赖隐式默认值，语义更明确）。
+- 语义：SCNet `/api/llm/v1/models` 需要 `Authorization: Bearer <API Key>`（无鉴权实测 HTTP 400），`models.refresh` 必须带账号；声明后宿主全局/定时目录刷新会自动挑维护账号传入（`maintenance_accounts_for_provider`），无账号时保留兜底模型清单并提示「没有可用账号」。
+- 仅 metadata 增加一字段，其余代码与 0.1.7 完全一致；真机冒烟 + 离线回归全 PASS（init 输出能力含 `refresh_uses_account: true`）。
 
 ## 0.1.7：客户端指纹升 4.4.0（协议未变）
 
@@ -230,8 +236,8 @@ KEY 登录读不到明细时给保守提示。"本来没额度"与"额度用完"
 
 ## 发布与收录
 
-- **GitHub Release**：`v0.1.6`（当前已发布，正式非 prerelease）附 `scnet-agent2api-0.1.6-wasm32-unknown-unknown.zip` 与同名 `.sha256`；历史版本保留为回滚点（原包不动）。
-- **Gitee Release**：`v0.1.6` 已同步（`agentmax/scnet-agent2api`）。
+- **GitHub Release**：`v0.1.7`（上一版，正式非 prerelease）与 `v0.1.8` 附对应 `{id}-{version}-wasm32-unknown-unknown.zip` 与同名 `.sha256`；历史版本保留为回滚点（原包不动）。
+- **Gitee Release**：`v0.1.8` 已同步（`agentmax/scnet-agent2api`）。
 - **自定义插件源（已上线）**：Agent2API → 插件 → 插件设置 → 插件源，填
   `https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json`
   （schemaVersion 2，含本插件与 WorkSwarm 插件；catalog 内版本与资产随新版更新）。
@@ -278,5 +284,5 @@ pwsh -File build.ps1 -SdkPath <Agent2Providers\wasm\sdk 本地路径>
 - `pack.json` / `wasm.json`　插件清单与能力/origin 声明
 - `assets/scnet.png|svg`　图标（提取自计算服务.exe）
 - `probe-scnet.mjs` / `check-activity.mjs` / `sms-probe.mjs` / `smoke-test.mjs`　真机验证脚本
-- `dist/`　wasm 与可导入 ZIP（当前 0.1.7；旧版包留在 Release 里，不进仓）
+- `dist/`　wasm 与可导入 ZIP（当前 0.1.8；旧版包留在 Release 里，不进仓）
 
