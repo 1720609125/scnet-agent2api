@@ -54,6 +54,8 @@ function hostDispatch(method, params) {
         body = ok({ token: 'tk-mock' });
       } else if (url.includes('current-user-info')) {
         body = ok({ accessToken: 'tk-mock', id: 'u-1', userName: 'tester' });
+      } else if (url.includes('curuser-group-list')) {
+        body = ok([{ accountId: 'acct-1', groupId: 'grp-1', isGroupLeader: 'Leader', accountStatus: 'Normal' }]);
       } else if (url.includes('curuser-group-names')) {
         body = ok([{ accountId: 'acct-1', groupId: 'grp-1', groupRole: 'Leader' }]);
       } else if (url.includes('config/status')) {
@@ -169,6 +171,7 @@ res = okCall('account.normalize', {
   name: '导入-2', source: { kind: 'file_text', content: JSON.stringify({ accessToken: 'tok-from-file' }) },
 });
 check(seenUrls.some((u) => u.includes('loginDesktopClientByToken.action')), '未走桌面令牌登录');
+check(seenUrls.some((u) => u.includes('curuser-group-list?start=0&limit=9999')), '未走 4.4.1 团队列表接口');
 check(res.secret?.access_token === 'tk-mock', 'access_token 未更新: ' + res.secret?.access_token);
 check(res.secret?.cookies?.SESSION === 'SESSION=mock-session', 'Cookie 未回填');
 check(res.secret?.account_id === 'acct-1', 'account_id 未补齐');
