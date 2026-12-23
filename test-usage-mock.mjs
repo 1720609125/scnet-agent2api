@@ -8,6 +8,8 @@ import crypto from 'node:crypto';
 const MODE = process.argv[2] || 'partial';
 const ZERO = MODE === 'zero';
 const ISO = MODE === 'iso';
+const LEGACY = MODE === 'legacy';
+const PAGES = MODE === 'pages';
 const wasmPath = path.join('dist', 'scnet.wasm');
 const wasmBytes = fs.readFileSync(wasmPath);
 const now = Date.now();
@@ -57,6 +59,7 @@ const account = {
 const stateStore = new Map();
 const streams = new Map();
 let httpSeq = 0;
+let statsCalls = 0;
 
 function hostDispatch(method, params) {
   switch (method) {
@@ -83,7 +86,18 @@ function hostDispatch(method, params) {
       let body;
       let status = 200;
       if (url.includes('/resource/list/statistics')) {
-        const data = ISO ? { list, totalBalance: 300, totalPurchaseCount: 10_000_500, totalUsed: 10_000_200 } : { list };
+        statsCalls++;
+        const total = ZERO ? '0' : '300';
+        let data;
+        if (LEGACY) {
+          data = { list };
+        } else if (PAGES) {
+          const half = Math.ceil(list.length / 2);
+          const records = statsCalls === 1 ? list.slice(0, half) : list.slice(half);
+          data = { records, total: list.length, pages: 2, totalBalance: total, totalPurchaseCount: '10000500', totalUsed: '10000200' };
+        } else {
+          data = { records: list, total: list.length, pages: 1, totalBalance: total, totalPurchaseCount: '10000500', totalUsed: '10000200' };
+        }
         body = Buffer.from(JSON.stringify({ code: 0, data }), 'utf8');
       } else {
         status = 404;
@@ -148,7 +162,19 @@ if (ZERO) {
   if (usage.totalLeft !== 0) throw new Error('全部为 0 时 totalLeft 必须是 0，实际 ' + usage.totalLeft);
   if ((usage.windows || []).length !== 2) throw new Error('两个有效模型都要保留窗口，实际 ' + (usage.windows || []).length);
   if (!src['GLM-5.3-Flash'] || !src['SCNet-Max']) throw new Error('quotaSources 缺模型');
-  console.log('\n[PASS] 全零场景：窗口保留、totalLeft=0（限制器可判「账号已跳过」）');
+  console.log('\n[PASS] 全零场景（records + 字符串 totalBalance）：窗口保留、totalLeft=0（限制器可判「账号已跳过」）');
+} else if (PAGES) {
+  if (statsCalls !== 2) throw new Error('4.4.1 分页未拉完：statsCalls=' + statsCalls);
+  if (!byKey['GLM-5.3-Flash']) throw new Error('分页后的 0 额度有效模型被隐藏');
+  if (!byKey['SCNet-Max'] || byKey['SCNet-Max'].limit !== 500) throw new Error('跨页叠加不对，limit=' + byKey['SCNet-Max']?.limit);
+  if (byKey['Dead-Model']) throw new Error('disable 套餐没剔除');
+  if (usage.totalLeft !== 300) throw new Error('totalLeft 应为字符串 totalBalance=300，实际 ' + usage.totalLeft);
+  console.log('\n[PASS] 4.4.1 分页场景：records 两页合并、过期/停用剔除、0 额度保留');
+} else if (LEGACY) {
+  if (!byKey['GLM-5.3-Flash'] || byKey['GLM-5.3-Flash'].remaining !== 0) throw new Error('旧 list 响应兼容异常');
+  if (!byKey['SCNet-Max'] || byKey['SCNet-Max'].limit !== 500) throw new Error('旧 list 响应叠加不对');
+  if (byKey['Dead-Model']) throw new Error('disable 套餐没剔除');
+  console.log('\n[PASS] 旧 list 响应兼容：窗口与叠加保持正确');
 } else if (ISO) {
   if (!byKey['GLM-5.3-Flash']) throw new Error('0 额度的有效模型被隐藏了');
   if (byKey['GLM-5.3-Flash'].limit !== 10_000_000) throw new Error('ISO 过期套餐没剔除，limit=' + byKey['GLM-5.3-Flash'].limit);
