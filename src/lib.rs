@@ -1,4 +1,4 @@
-//! SCNet（国家超算互联网 / 曙光 "计算服务" 桌面端 4.3.0）免费模型 Agent2API 提供商插件。
+//! SCNet（国家超算互联网 / 曙光 "计算服务" 桌面端 4.4.1）免费模型 Agent2API 提供商插件。
 //!
 //! 三种登录：账号密码（RSA-PKCS1 加密后表单提交）、手机短信验证码（先发码再校验）、
 //! 粘贴 LLM API KEY。登录成功后按桌面端同一流程签发/复用 Activity API Key，
@@ -28,7 +28,9 @@ const SEND_SMS: &str = "/ac/api/auth/sendDesktopClientPhoneCode.action";
 const LOGIN_SMS: &str = "/ac/api/auth/loginDesktopClientByPhoneCode.action";
 const LOGIN_TOKEN: &str = "/ac/api/auth/loginDesktopClientByToken.action";
 const USER_INFO: &str = "/acx/user/users/current-user-info";
-const GROUPS: &str = "/acx/user/customer/group/curuser-group-names";
+const GROUPS: &str = "/acx/user/customer/group/curuser-group-list";
+const GROUPS_LEGACY: &str = "/acx/user/customer/group/curuser-group-names";
+const ACCOUNT_INIT: &str = "/acx/user/accounts/account-init";
 const CLUSTER: &str = "/acx/user/users/cluster-user-detail";
 const KEY_ACTIVITY: &str = "/acx/llm/api-key/createActivityApiKey";
 const KEY_QUERY: &str = "/acx/llm/api-key/query";
@@ -44,7 +46,7 @@ const COUPON_STATUS: &str = "/acx/market/coupon/redeem-status";
 /// 桌面端设备活动券的 AES-128-ECB 固定密钥（crypto-js Utf8.parse）。
 const COUPON_AES_KEY: &[u8; 16] = b"1234567890abcdef";
 /// 桌面端 package.json / scnetBuild.version（请求头 version 字段同源）。
-const CLIENT_VERSION: &str = "4.4.0";
+const CLIENT_VERSION: &str = "4.4.1";
 
 /// 桌面端内置的登录密码 RSA 公钥（SPKI DER，512-bit，PKCS#1 v1.5 填充）。
 const RSA_SPKI: &str = "MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBALaXEnbjI6fjy+t9W9AiO/KS0q+b/OZFS+7ykinLbiriUx9P8BcuuHnVbXNiZp5jW70eVGBtX4DhGUPzJa1YT/8CAwEAAQ==";
@@ -374,6 +376,56 @@ fn new_secret(kind: &str) -> Value {
 }
 
 /// 登录后按桌面端流程补齐：用户信息 → 团队账户 → 模型服务开通 → Activity KEY。
+/// 团队账户选择（对齐 4.4.1 客户端 VBt）：Leader 优先；成员 ≥2 时取加入时间最早者，否则取首个成员。
+fn group_is_leader(g: &Value) -> bool {
+    g["isGroupLeader"].as_str() == Some("Leader") || g["groupRole"].as_str() == Some("Leader")
+}
+
+fn group_is_member(g: &Value) -> bool {
+    g["isGroupLeader"].as_str() == Some("Member")
+        || (g["isGroupLeader"].is_null() && g["groupRole"].as_str() == Some("Member"))
+}
+
+fn group_join_ms(g: &Value) -> Option<f64> {
+    let raw = ["joinTime", "joinGroupTime", "joinedAt"].iter()
+        .find_map(|k| g.get(*k).filter(|v| !v.is_null()))?;
+    let s = match raw {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    if (s.len() == 10 || s.len() == 13) && s.bytes().all(|c| c.is_ascii_digit()) {
+        let value: f64 = s.parse().ok()?;
+        return Some(if s.len() == 10 { value * 1000.0 } else { value });
+    }
+    parse_iso_ms(&s).map(|ms| ms as f64)
+}
+
+fn pick_group(list: &[Value]) -> Option<&Value> {
+    if let Some(leader) = list.iter().find(|g| group_is_leader(g)) {
+        return Some(leader);
+    }
+    let members: Vec<&Value> = list.iter().filter(|g| group_is_member(g)).collect();
+    if members.len() < 2 {
+        return members.first().copied().or_else(|| list.first());
+    }
+    let times: Vec<Option<f64>> = members.iter().map(|g| group_join_ms(g)).collect();
+    if times.iter().all(Option::is_some) {
+        let mut best_idx = 0usize;
+        let mut best_time = times[0].unwrap_or(f64::MAX);
+        for (i, t) in times.iter().enumerate().skip(1) {
+            if let Some(ts) = t {
+                if *ts < best_time {
+                    best_idx = i;
+                    best_time = *ts;
+                }
+            }
+        }
+        return Some(members[best_idx]);
+    }
+    members.first().copied()
+}
+
 fn enrich_session(secret: &mut Value) -> Result<()> {
     let info = mgmt(secret, "GET", &format!("{USER_INFO}?includeToken=true&refresh=true"), None)?;
     if let Some(t) = info["accessToken"].as_str().filter(|t| !t.is_empty()) {
@@ -383,11 +435,33 @@ fn enrich_session(secret: &mut Value) -> Result<()> {
         .or_else(|| info["id"].as_i64().map(|v| v.to_string())).unwrap_or_default());
     secret["user_name"] = json!(text(&info, &["userName", "username", "name"]));
 
-    let groups = mgmt(secret, "GET", GROUPS, None).unwrap_or(Value::Null);
-    let leader = groups.as_array().and_then(|list| list.iter()
-        .find(|g| g["groupRole"].as_str() == Some("Leader") || g["isGroupLeader"].as_str() == Some("Leader")));
-    let mut account_id = leader.and_then(|g| g["accountId"].as_str()).unwrap_or("").to_string();
-    let mut group_id = leader.and_then(|g| g["groupId"].as_str()).unwrap_or("").to_string();
+    // 4.4.1 起团队账户列表改走 curuser-group-list（分页参数 start/limit）；
+    // 空列表时按官方流程先 account-init 再重拉，旧端点仅作兜底。
+    let mut groups = mgmt(secret, "GET", &format!("{GROUPS}?start=0&limit=9999"), None)
+        .unwrap_or(Value::Null);
+    let mut group_list = groups.as_array().cloned().unwrap_or_default();
+    if group_list.is_empty() {
+        let _ = mgmt(secret, "POST", ACCOUNT_INIT, None);
+        groups = mgmt(secret, "GET", &format!("{GROUPS}?start=0&limit=9999"), None)
+            .unwrap_or(Value::Null);
+        group_list = groups.as_array().cloned().unwrap_or_default();
+    }
+    if group_list.is_empty() {
+        let legacy = mgmt(secret, "GET", GROUPS_LEGACY, None).unwrap_or(Value::Null);
+        group_list = legacy.as_array().cloned().unwrap_or_default();
+    }
+    let chosen = pick_group(&group_list);
+    if let Some(g) = chosen {
+        if g["accountStatus"].as_str() == Some("Disable") {
+            return Err(Error::http(
+                403,
+                "当前账号已停用，您可添加自定义模型或前往SCNet充值。如有疑问，请联系平台客服。",
+            )
+            .with_code("account_suspended"));
+        }
+    }
+    let mut account_id = chosen.and_then(|g| g["accountId"].as_str()).unwrap_or("").to_string();
+    let mut group_id = chosen.and_then(|g| g["groupId"].as_str()).unwrap_or("").to_string();
     if account_id.is_empty() {
         let cluster = mgmt(secret, "GET", CLUSTER, None).unwrap_or(Value::Null);
         if let Some(first) = cluster.as_array().and_then(|l| l.first()) {
@@ -406,9 +480,11 @@ fn enrich_session(secret: &mut Value) -> Result<()> {
         }
     }
 
-    // 免费额度 KEY：优先 Activity Key；API010010 时走团队 key 查询/创建（与桌面端一致）。
+    // 免费额度 KEY：优先 Activity Key（4.4.1 起请求体按客户端传 accountId）；
+    // API010010 时走团队 key 查询/创建（与桌面端一致）。
     let mut key = String::new();
-    match mgmt(secret, "POST", KEY_ACTIVITY, Some(&json!({}))) {
+    let key_body = if account_id.is_empty() { json!({}) } else { json!({ "accountId": account_id }) };
+    match mgmt(secret, "POST", KEY_ACTIVITY, Some(&key_body)) {
         Ok(data) => key = pick_key(&data),
         Err(e) if e.message.contains("API010010") => {}
         Err(e) => return Err(e),
@@ -458,6 +534,12 @@ fn pick_key(data: &Value) -> String {
 /// 上游数值字段可能是字符串（"101405464"），统一解析。
 fn num(v: &Value) -> f64 {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0.0)
+}
+
+fn num_opt(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|n| n.is_finite())
 }
 
 fn view(secret: &Value) -> Value {
@@ -1187,6 +1269,42 @@ fn models_refresh() -> Result<Value> {
     Ok(sdk::catalog::refreshed(models))
 }
 
+/// 拉取全部额度记录：4.4.1 起统计接口返回 `records` + 分页（`pages`/`total`），
+/// 旧响应 `list` 仍兼容；同时返回官方合计 `totalBalance`（字符串/数字均解析）。
+fn statistics_records(secret: &mut Value, account_id: &str) -> Result<(Vec<Value>, Option<f64>)> {
+    let size = 100u64;
+    let first = mgmt(
+        secret,
+        "POST",
+        STATISTICS,
+        Some(&json!({ "accountId": account_id, "page": 1, "size": size })),
+    )?;
+    let mut records = first["records"].as_array().cloned()
+        .or_else(|| first["list"].as_array().cloned())
+        .unwrap_or_default();
+    let official_total = first.get("totalBalance").and_then(num_opt).filter(|v| *v >= 0.0);
+    if first["records"].is_array() {
+        let pages = first["pages"].as_u64()
+            .or_else(|| first["pages"].as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            .unwrap_or(1)
+            .min(50);
+        for page in 2..=pages {
+            let data = mgmt(
+                secret,
+                "POST",
+                STATISTICS,
+                Some(&json!({ "accountId": account_id, "page": page, "size": size })),
+            )?;
+            let more = data["records"].as_array().cloned().unwrap_or_default();
+            if more.is_empty() {
+                break;
+            }
+            records.extend(more);
+        }
+    }
+    Ok((records, official_total))
+}
+
 fn usage_query() -> Result<Value> {
     let mut secret = sdk::account()?["secret"].clone();
     if secret["login_kind"].as_str() == Some("key") || secret["access_token"].as_str().unwrap_or("").is_empty() {
@@ -1197,11 +1315,11 @@ fn usage_query() -> Result<Value> {
     if account_id.is_empty() {
         return Ok(json!({ "provider": PROVIDER, "windows": [] }));
     }
-    let data = mgmt(&mut secret, "POST", STATISTICS, Some(&json!({ "accountId": account_id })))?;
+    let (records, official_total) = statistics_records(&mut secret, &account_id)?;
     // 同一模型的多个套餐自动叠加：剩余与总量都求和。
     // 有效套餐（未停用、未过期）一律建窗口，剩余为 0 也保留 —— 面板才能显示「该模型 0 额度」，
     // 限制器也才有分模型数据可判；过期的套餐由 plan_enabled 剔除。不输出总额窗口。
-    let plans = merge_plans(data["list"].as_array().map(Vec::as_slice).unwrap_or_default());
+    let plans = merge_plans(&records);
     let mut windows: Vec<Value> = Vec::new();
     let mut sources: Vec<Value> = Vec::new();
     let mut total_left = 0.0f64;
@@ -1239,8 +1357,7 @@ fn usage_query() -> Result<Value> {
     // 宿主「账号主额度·全部模型」只认顶层标量 totalLeft/available：
     // 各窗口都带 window/group/remainingPercent，锚不到唯一标量，必须显式给合计，
     // 否则「剩余额度 < 阈值」的条件永远判不出真假，账号不会被限制器跳过。
-    // 4.3.0 起上游直接给官方合计 totalBalance，优先采用；缺失时退回各模型剩余求和。
-    let official_total = data["totalBalance"].as_f64().filter(|v| v.is_finite() && *v >= 0.0);
+    // 4.3.0 起上游直接给官方合计 totalBalance（4.4.1 实测为字符串数值），优先采用；缺失时退回各模型剩余求和。
     usage["totalLeft"] = json!(official_total.unwrap_or(total_left));
     Ok(usage)
 }
@@ -1293,8 +1410,8 @@ struct QuotaPlan {
     expires_at: i64,
 }
 
-const QUOTA_CACHE_KEY: &str = "scnet-quota-plans-v4";
-const QUOTA_CACHE_SCHEMA: u32 = 4;
+const QUOTA_CACHE_KEY: &str = "scnet-quota-plans-v5";
+const QUOTA_CACHE_SCHEMA: u32 = 5;
 const QUOTA_CACHE_TTL_MS: i64 = 60_000;
 
 /// 单个套餐条目 → (剩余, 总量)。总量优先取 purchaseCount（套餐购买额度），缺失时退回剩余量。
@@ -1466,8 +1583,8 @@ fn quota_plans() -> Option<Vec<QuotaPlan>> {
     if account_id.is_empty() {
         return None;
     }
-    let data = mgmt(&mut secret, "POST", STATISTICS, Some(&json!({ "accountId": account_id }))).ok()?;
-    let acc = merge_plans(data["list"].as_array().map(Vec::as_slice).unwrap_or_default());
+    let (records, _) = statistics_records(&mut secret, &account_id).ok()?;
+    let acc = merge_plans(&records);
     let value = json!({
         "plans": acc.iter()
             .map(|p| json!({ "model": p.model, "balance": p.balance, "limit": p.limit, "plans": p.plans, "expiresAt": p.expires_at }))
