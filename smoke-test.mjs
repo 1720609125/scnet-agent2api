@@ -245,12 +245,25 @@ for (const [k, v] of Object.entries(viewNow)) {
 }
 console.log('[view] 全标量 ✔:', Object.keys(viewNow).join(','));
 
-// 常驻表单入口：normalize 收 username/password（空密码应命中参数校验，不发上游请求）
+// 静态表单入口：4.4.1 账号密码已升级为交互式图形验证码，normalize 不再直接发密码
 let formOk = false;
 try {
   callPlugin('account.normalize', { source: { kind: 'manual', payload: { methodIndex: 0, inputs: { username: 'smoke', password: '' } } } });
-} catch (e) { formOk = /请填写账号与密码/.test(e.message); console.log('[normalize/form] 路由命中 ✔:', e.message); }
-if (!formOk) throw new Error('normalize 常驻表单入口未命中');
+} catch (e) { formOk = /交互式图形验证码/.test(e.message); console.log('[normalize/form] 静态入口已禁用 ✔:', e.message); }
+if (!formOk) throw new Error('normalize 密码静态入口提示不正确');
+
+// 交互式密码登录：真实请求 isNeedCpatcha / getClientCaptcha 并返回内联图片
+const pwdFlow = 'smoke-pwd-' + Date.now();
+const pwdStart = callPlugin('login.start', { flow: pwdFlow, payload: { methodIndex: 0 } });
+const pwdInteraction = pwdStart.interaction;
+const pwdKeys = (pwdInteraction?.fields || []).map((f) => f.key);
+if (!pwdKeys.includes('username') || !pwdKeys.includes('password')) throw new Error('login.start 缺账号密码字段');
+const pwdNeedsCaptcha = pwdKeys.includes('captcha');
+if (pwdNeedsCaptcha && !(pwdInteraction?.qr?.imageDataUrl || '').startsWith('data:image/')) throw new Error('login.start 缺图形验证码图片');
+const pwdPoll = callPlugin('login.poll', { flow: pwdFlow });
+if (JSON.stringify(pwdPoll.interaction) !== JSON.stringify(pwdInteraction)) throw new Error('login.poll 交互签名不稳定');
+callPlugin('login.cancel', { flow: pwdFlow });
+console.log('[login.start/password] 交互字段:', pwdKeys.join(','), '| 图形验证码:', pwdNeedsCaptcha ? `需要（图片 ${pwdInteraction.qr.imageDataUrl.length} 字符）` : '当前无需');
 
 const ensured = callPlugin('token.ensure', {});
 console.log('[ensure] api_key:', mask(ensured));
