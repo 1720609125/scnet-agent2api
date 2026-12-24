@@ -8,7 +8,7 @@
 
 use agent2api_wasm_sdk::{
     self as sdk, http, json,
-    login::{self, sms, Field, Interaction},
+    login::{self, sms},
     sse::SseDecoder,
     state::{self, Scope, Snapshot},
     Error, Result, Value,
@@ -27,6 +27,8 @@ const LOGIN_PASSWORD: &str = "/ac/api/auth/loginDesktopClient.action";
 const SEND_SMS: &str = "/ac/api/auth/sendDesktopClientPhoneCode.action";
 const LOGIN_SMS: &str = "/ac/api/auth/loginDesktopClientByPhoneCode.action";
 const LOGIN_TOKEN: &str = "/ac/api/auth/loginDesktopClientByToken.action";
+const NEED_CAPTCHA: &str = "/ac/api/auth/isNeedCpatcha.action";
+const GET_CAPTCHA: &str = "/ac/api/auth/getClientCaptcha.action";
 const USER_INFO: &str = "/acx/user/users/current-user-info";
 const GROUPS: &str = "/acx/user/customer/group/curuser-group-list";
 const GROUPS_LEGACY: &str = "/acx/user/customer/group/curuser-group-names";
@@ -86,7 +88,7 @@ fn metadata() -> Value {
         "checkin": { "daily": true, "modes": ["checkin"],
             "description": "自动领取客户端活动券：clientActivity 领取兑换 + 设备序列号活动券兑换（每设备每账号一次）" },
         "login_methods": [
-            { "kind": "browser", "button": "账号密码登录", "hint": "超算互联网账号密码；密码经 RSA 加密后提交，不落地保存。" },
+            { "kind": "browser", "button": "账号密码登录", "hint": "超算互联网账号密码（4.4.1 需图形验证码）；密码经 RSA 加密后提交，不落地保存。" },
             { "kind": "sms", "hint": "手机号验证码登录" },
             { "kind": "token", "label": "粘贴 API KEY", "placeholder": "控制台 LLM API Key（sk-…）", "extra_fields": [] }
         ],
@@ -108,12 +110,9 @@ fn file_label(locale: &str) -> &'static str {
 
 fn auth_methods(locale: &str) -> Value {
     json!({ "methods": [
-        { "methodIndex": 0, "type": "api", "label": "账号密码登录",
-            "prompts": [
-                { "key": "username", "type": "text", "label": "账号（用户名/手机号）" },
-                { "key": "password", "type": "text", "label": "密码", "secret": true }
-            ],
-            "instructions": "表单常驻显示；密码用客户端内置 RSA 公钥加密后提交，插件不保存密码。" },
+        { "methodIndex": 0, "type": "oauth", "label": "账号密码登录",
+            "prompts": [], "browserMode": "none", "manualCallback": false,
+            "instructions": "点击下方登录按钮后，填写超算互联网账号、密码与图片中的图形验证码；密码用客户端内置 RSA 公钥加密后提交，插件不保存密码。" },
         sms::method(1, "验证码登录", sms::Config {
             phone_label: "手机号".into(),
             phone_placeholder: "中国大陆 11 位手机号".into(),
@@ -280,14 +279,15 @@ fn auth_form(path: &str, form: &str, cookie: &str) -> Result<(Value, Vec<(String
 }
 
 fn auth_form_with(path: &str, form: &str, cookie: &str, minimal: bool) -> Result<(Value, Vec<(String, String)>)> {
+    let ua = format!("scnet-client/{}", CLIENT_VERSION);
     let mut headers = if minimal {
-        // 登录链路（短信/密码表单）口径：仅 form + scnet-client UA。
+        // 登录链路（短信表单）口径：仅 form + scnet-client UA。
         // 服务端会校验 UA 里的客户端版本（实测 4.1.2 → 1016，4.2.3 → code 0），故与 CLIENT_VERSION 同源。
-        let ua = format!("scnet-client/{}", CLIENT_VERSION);
         json!({ "content-type": "application/x-www-form-urlencoded", "user-agent": ua })
     } else {
         let mut h = base_headers();
         h["content-type"] = json!("application/x-www-form-urlencoded; charset=UTF-8");
+        h["user-agent"] = json!(ua);
         h
     };
     if !cookie.is_empty() { headers["cookie"] = json!(cookie); }
@@ -299,6 +299,27 @@ fn auth_form_with(path: &str, form: &str, cookie: &str, minimal: bool) -> Result
     let v: Value = serde_json::from_slice(&raw)
         .map_err(|_| Error::http(502, format!("SCNet 登录响应不是 JSON（HTTP {status}")))?;
     Ok((v, raw_headers))
+}
+
+/// 登录前 JSON 查询（图形验证码需求 / 图片）：GET、返回 JSON 与原始 Set-Cookie。
+fn auth_get(path: &str, cookie: &str) -> Result<(Value, Vec<(String, String)>)> {
+    let mut headers = base_headers();
+    headers["user-agent"] = json!(format!("scnet-client/{}", CLIENT_VERSION));
+    if !cookie.is_empty() { headers["cookie"] = json!(cookie); }
+    let resp = http::open_raw_timeout("GET", &join_url(WEB, path), headers, None, 30_000)?;
+    let status = resp.status;
+    let headers = resp.headers.clone();
+    let raw_headers = resp.headers_raw.clone();
+    let raw = decode_bytes(&headers, resp.bytes(1024 * 1024)?)?;
+    let v: Value = serde_json::from_slice(&raw)
+        .map_err(|_| Error::http(502, format!("SCNet 登录配置响应不是 JSON（HTTP {status}）")))?;
+    Ok((v, raw_headers))
+}
+
+fn response_code(v: &Value) -> String {
+    v["code"].as_str().map(str::to_string)
+        .or_else(|| v["code"].as_i64().map(|c| c.to_string()))
+        .unwrap_or_default()
 }
 
 fn login_code_ok(v: &Value) -> Result<()> {
@@ -622,19 +643,86 @@ fn cas_replace(snapshot: &Snapshot, key: &str, value: Value, ttl_ms: i64) -> Res
     Ok(())
 }
 
-fn password_interaction(step: &str, message: &str) -> Interaction {
-    Interaction {
-        id: step.to_string(),
-        title: "SCNet 账号密码登录".into(),
-        message: message.to_string(),
-        fields: vec![
-            Field { key: "username".into(), label: "账号（用户名/手机号）".into(), kind: "text".into(),
-                secret: false, optional: false, options: Vec::new() },
-            Field { key: "password".into(), label: "密码".into(), kind: "text".into(),
-                secret: true, optional: false, options: Vec::new() },
-        ],
-        captcha: None,
+struct CaptchaTicket {
+    key: String,
+    image: String,
+    cookies: String,
+}
+
+fn merge_cookie(cookie: &str, raw: &[(String, String)]) -> String {
+    let mut jar = json!({ "cookies": {} });
+    for part in cookie.split(';') {
+        let part = part.trim();
+        let Some((key, _)) = part.split_once('=') else { continue };
+        let key = key.trim();
+        if !key.is_empty() { jar["cookies"][key] = json!(part); }
     }
+    feed_cookies(&mut jar, raw);
+    cookie_header(&jar)
+}
+
+/// 4.4.1 登录页新增图形验证码：先问 isNeedCpatcha，需要时取 getClientCaptcha 的图片与 captchaKey。
+fn fetch_captcha(cookie: &str) -> Result<Option<CaptchaTicket>> {
+    let (need, need_raw) = auth_get(NEED_CAPTCHA, cookie)?;
+    let code = response_code(&need);
+    if code != "0" {
+        let msg = text(&need, &["msg", "message"]);
+        return Err(Error::http(502, format!("SCNet 图形验证码状态查询失败（{code}：{msg}）")));
+    }
+    let mut cookies = merge_cookie(cookie, &need_raw);
+    if need["data"].as_bool() != Some(true) {
+        return Ok(None);
+    }
+    let (cap, cap_raw) = auth_get(GET_CAPTCHA, &cookies)?;
+    let code = response_code(&cap);
+    if code != "0" {
+        let msg = text(&cap, &["msg", "message"]);
+        return Err(Error::http(502, format!("SCNet 图形验证码获取失败（{code}：{msg}）")));
+    }
+    cookies = merge_cookie(&cookies, &cap_raw);
+    let key = text(&cap, &["captchaKey"]);
+    let image = cap["data"].as_str().unwrap_or("").trim().to_string();
+    let image_ok = ["data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,"]
+        .iter().any(|prefix| image.starts_with(prefix));
+    if key.is_empty() || !image_ok || image.len() > 170_000 {
+        return Err(Error::http(502, "SCNet 图形验证码响应格式无效"));
+    }
+    Ok(Some(CaptchaTicket { key, image, cookies }))
+}
+
+fn password_interaction(step: &str, message: &str, image: Option<&str>, expires_at: i64) -> Value {
+    let mut fields = vec![
+        json!({ "key": "username", "label": "账号（用户名/手机号）", "type": "text",
+            "secret": false, "optional": false, "options": [] }),
+        json!({ "key": "password", "label": "密码", "type": "text",
+            "secret": true, "optional": false, "options": [] }),
+    ];
+    if image.is_some() {
+        fields.push(json!({ "key": "captcha", "label": "图形验证码（上方图片）", "type": "text",
+            "secret": false, "optional": false, "options": [] }));
+    }
+    let mut interaction = json!({
+        "id": step, "title": "SCNet 账号密码登录", "message": message, "fields": fields
+    });
+    if let Some(image) = image {
+        // 宿主 Interaction 没有独立的位图字段：用 qr.imageDataUrl 渲染 4.4.1 图形验证码。
+        interaction["qr"] = json!({ "imageDataUrl": image, "expiresAt": expires_at });
+    }
+    interaction
+}
+
+fn password_started(flow: &str, interaction: &Value) -> Value {
+    json!({
+        "flow": flow, "url": "", "poll_interval_ms": 1500,
+        "instructions": interaction["message"].as_str().unwrap_or(""),
+        "interaction": interaction,
+        "login_ui": { "browserMode": "none", "manualCallback": false,
+            "callbackInput": "url", "cookieCapture": null, "captureCallback": false }
+    })
+}
+
+fn login_live(created: i64) -> bool {
+    created > 0 && sdk::now().saturating_sub(created) < LOGIN_TTL_MS - 1000
 }
 
 fn login_start(params: &Value) -> Result<Value> {
@@ -647,29 +735,50 @@ fn login_start(params: &Value) -> Result<Value> {
     let phase = snapshot.value["phase"].as_str().unwrap_or("");
     let created = snapshot.value["created_at"].as_i64().unwrap_or(0);
     // 只有"正在进行中"的密码步骤才阻止新登录；done/failed 墓碑允许直接重新发起
-    if phase == "password" && created > 0 && sdk::now() - created <= LOGIN_TTL_MS {
+    if phase == "password" && login_live(created) {
         return Err(Error::http(409, "已有进行中的登录，请先完成或取消"));
     }
+    let ticket = fetch_captcha("")?;
     let step = random_hex(12)?;
+    let created_at = sdk::now();
+    let message = if ticket.is_some() {
+        "填写超算互联网账号与密码，并输入图片中的图形验证码；密码经 RSA 加密提交，不保存。"
+    } else {
+        "填写超算互联网账号与密码；密码经 RSA 加密提交，不保存。"
+    };
+    let interaction = password_interaction(
+        &step, message, ticket.as_ref().map(|t| t.image.as_str()), created_at + LOGIN_TTL_MS,
+    );
     cas_replace(&snapshot, LOGIN_KEY, json!({
-        "phase": "password", "step": step, "flow": flow, "created_at": sdk::now()
+        "phase": "password", "step": step, "flow": flow, "created_at": created_at, "attempts": 0,
+        "message": message,
+        "captcha_key": ticket.as_ref().map(|t| t.key.as_str()).unwrap_or(""),
+        "captcha_image": ticket.as_ref().map(|t| t.image.as_str()).unwrap_or(""),
+        "cookies": ticket.as_ref().map(|t| t.cookies.as_str()).unwrap_or("")
     }), LOGIN_TTL_MS)?;
-    let mut started = login::start(&flow, password_interaction(&step, "填写超算互联网账号与密码；密码经 RSA 加密提交，不保存。"));
-    started["login_ui"] = json!({ "browserMode": "none", "manualCallback": false,
-        "callbackInput": "url", "cookieCapture": null, "captureCallback": false });
-    Ok(started)
+    Ok(password_started(&flow, &interaction))
 }
 
-fn password_login(username: &str, password: &str) -> Result<Value> {
+fn password_login(username: &str, password: &str, captcha: &str, captcha_key: &str, cookie: &str) -> Result<Value> {
     if username.is_empty() || username.len() > 128 || password.is_empty() {
         return Err(Error::http(400, "请填写账号与密码"));
     }
     let encrypted = rsa_encrypt_password(password)?;
     let form = format!(
-        "username={}&password={}&captcha=&encrypted=true&isSevenDaysValidity=true&sensors_anon_id=&captchaKey=",
-        form_encode(username), form_encode(&encrypted)
+        "username={}&password={}&captcha={}&encrypted=true&isSevenDaysValidity=true&sensors_anon_id=&captchaKey={}",
+        form_encode(username), form_encode(&encrypted), form_encode(captcha.trim()), form_encode(captcha_key)
     );
-    let (v, resp) = auth_form(LOGIN_PASSWORD, &form, "")?;
+    let (v, resp) = auth_form(LOGIN_PASSWORD, &form, cookie)?;
+    let code = response_code(&v);
+    if code == "1006" {
+        return Err(Error::http(400, "图形验证码错误或已过期").with_code("captcha_invalid"));
+    }
+    if code == "1014" {
+        return Err(Error::http(401, "账号或密码错误（1014）").with_code("login_failed"));
+    }
+    if code == "1021" {
+        return Err(Error::http(429, "登录尝试过于频繁（1021），请 5 分钟后再试").with_code("login_failed"));
+    }
     login_code_ok(&v).map_err(|e| redact(e, &[password.to_string()]))?;
     let mut secret = new_secret("password");
     feed_cookies(&mut secret, &resp);
@@ -680,23 +789,68 @@ fn password_login(username: &str, password: &str) -> Result<Value> {
     account_json(&secret)
 }
 
+fn password_retry(snapshot: &Snapshot, flow: &str) -> Result<Value> {
+    let created = snapshot.value["created_at"].as_i64().unwrap_or(0);
+    let attempts = snapshot.value["attempts"].as_u64().unwrap_or(0) + 1;
+    let fail = |message: &str| -> Value {
+        let _ = cas_replace(snapshot, LOGIN_KEY, json!({
+            "phase": "failed", "flow": flow, "created_at": sdk::now(), "message": message
+        }), 120_000);
+        json!({ "state": "failed", "message": message })
+    };
+    if !login_live(created) {
+        return Ok(fail("登录已过期，请重新发起"));
+    }
+    if attempts >= 5 {
+        return Ok(fail("图形验证码连续错误次数过多，请重新发起登录"));
+    }
+    let ticket = match fetch_captcha("") {
+        Ok(ticket) => ticket,
+        Err(e) => return Ok(fail(&format!("图形验证码刷新失败：{}", e.message))),
+    };
+    let step = random_hex(12)?;
+    let message = if ticket.is_some() {
+        "需要图形验证码或验证码已过期，已刷新，请重新填写账号、密码和新的图形验证码。"
+    } else {
+        "图形验证码已取消要求，请重新填写账号与密码。"
+    };
+    let interaction = password_interaction(
+        &step, message, ticket.as_ref().map(|t| t.image.as_str()), created + LOGIN_TTL_MS,
+    );
+    let ttl = (created + LOGIN_TTL_MS - sdk::now()).max(1000);
+    cas_replace(snapshot, LOGIN_KEY, json!({
+        "phase": "password", "step": step, "flow": flow, "created_at": created, "attempts": attempts,
+        "message": message,
+        "captcha_key": ticket.as_ref().map(|t| t.key.as_str()).unwrap_or(""),
+        "captcha_image": ticket.as_ref().map(|t| t.image.as_str()).unwrap_or(""),
+        "cookies": ticket.as_ref().map(|t| t.cookies.as_str()).unwrap_or("")
+    }), ttl)?;
+    Ok(json!({ "state": "pending", "interaction": interaction }))
+}
+
 fn login_submit(params: &Value) -> Result<Value> {
     let flow = login_flow(params)?;
     let snapshot = state::get(Scope::Login, LOGIN_KEY, 1)?;
     let created = snapshot.value["created_at"].as_i64().unwrap_or(0);
     if snapshot.value["phase"].as_str() != Some("password")
         || snapshot.value["flow"].as_str() != Some(flow.as_str())
-        || created <= 0 || sdk::now() - created > LOGIN_TTL_MS
+        || !login_live(created)
         || params["interaction"].as_str() != snapshot.value["step"].as_str()
     {
         return Err(Error::http(409, "登录步骤已变化或过期，请重新发起"));
     }
     let username = text(&params["inputs"], &["username"]);
     let password = params["inputs"]["password"].as_str().unwrap_or("").to_string();
+    let captcha = text(&params["inputs"], &["captcha"]);
     if username.is_empty() || username.len() > 128 || password.is_empty() {
         return Err(Error::http(400, "请填写账号与密码"));
     }
-    let result = password_login(&username, &password);
+    let captcha_key = snapshot.value["captcha_key"].as_str().unwrap_or("");
+    if !captcha_key.is_empty() && captcha.is_empty() {
+        return Err(Error::http(400, "请填写图形验证码（见上方图片）"));
+    }
+    let cookie = snapshot.value["cookies"].as_str().unwrap_or("");
+    let result = password_login(&username, &password, &captcha, captcha_key, cookie);
     let current = state::get(Scope::Login, LOGIN_KEY, 1)?;
     // 墓碑 + 幂等：宿主可能在 submit 之后仍补一轮 poll，不能把结果清成 null，
     // 否则迟到的 poll 只能报"过期或取消"，真实失败原因也会被吞掉。
@@ -707,6 +861,7 @@ fn login_submit(params: &Value) -> Result<Value> {
             }), 120_000);
             Ok(login::done(account))
         }
+        Err(e) if e.code.as_deref() == Some("captcha_invalid") => password_retry(&current, &flow),
         Err(e) => {
             let _ = cas_replace(&current, LOGIN_KEY, json!({
                 "phase": "failed", "flow": flow, "created_at": sdk::now(), "message": e.message
@@ -729,13 +884,15 @@ fn login_poll(params: &Value) -> Result<Value> {
             "message": snapshot.value["message"].as_str().unwrap_or("SCNet 登录失败") }));
     }
     let created = snapshot.value["created_at"].as_i64().unwrap_or(0);
-    if phase != "password" || !same_flow
-        || created <= 0 || sdk::now() - created > LOGIN_TTL_MS
-    {
+    if phase != "password" || !same_flow || !login_live(created) {
         return Ok(json!({ "state": "failed", "message": "登录已过期或取消，请重新发起" }));
     }
-    Ok(login::pending(Some(password_interaction(
-        snapshot.value["step"].as_str().unwrap_or(""), "填写超算互联网账号与密码"))))
+    let step = snapshot.value["step"].as_str().unwrap_or("");
+    let image = snapshot.value["captcha_image"].as_str().filter(|s| !s.is_empty());
+    let message = snapshot.value["message"].as_str()
+        .unwrap_or("填写超算互联网账号与密码；密码经 RSA 加密提交，不保存。");
+    let interaction = password_interaction(step, message, image, created + LOGIN_TTL_MS);
+    Ok(json!({ "state": "pending", "interaction": interaction }))
 }
 
 fn login_cancel(params: &Value) -> Result<Value> {
@@ -864,9 +1021,10 @@ fn normalize(params: &Value) -> Result<Value> {
         else if params["inputs"].is_object() { &params["inputs"] }
         else { secret_in };
     let username = text(inputs, &["username", "accountName", "phoneNum"]);
-    let password = inputs["password"].as_str().unwrap_or("").to_string();
     if !username.is_empty() && inputs.get("password").is_some() {
-        return password_login(&username, &password);
+        // 4.4.1 图形验证码需要登录交互展示图片，不能走无交互的静态表单。
+        return Err(Error::http(400, "账号密码登录已升级为交互式图形验证码，请选择「账号密码登录」后点击登录按钮填写")
+            .with_code("login_method_required"));
     }
     // 凭据文件 / 粘贴 JSON：把 accessToken、API Key 从任意常见形状里挑出来
     let raw_credential = credential_text(params, inputs);
