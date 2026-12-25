@@ -4,9 +4,9 @@
 Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导入 ZIP 即可。
 
 - 插件 ID：`scnet-agent2api`　provider：`scnet`　许可：AGPL-3.0-only
-- 当前版本：**0.1.10**（客户端指纹 `4.4.1`）
-- 最新包：`dist/scnet-agent2api-0.1.10-wasm32-unknown-unknown.zip`
-  （318,940 字节，SHA256 `2cba654130ae919397b9881c6542588e64dc90abe625aeb03348a998f51117e7`）
+- 当前版本：**0.1.11**（客户端指纹 `4.4.1`）
+- 最新包：`dist/scnet-agent2api-0.1.11-wasm32-unknown-unknown.zip`
+  （318,738 字节，SHA256 `6f1478ab2b80bd6e19ed3a0fba777ec0e1e22d0b4c2ab8a9a69baaaad58e48a8`）
 - 管理面：`https://www.scnet.cn`　模型面：`https://api.scnet.cn/api/llm/v1`（OpenAI 兼容，Bearer API Key）
 - 免费额度只覆盖 **GLM-5.3-Flash**、**SCNet-Max**；其余模型上游返回 402，插件归类为 `quota_limited`。
 
@@ -46,7 +46,7 @@ Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导
 - 登录表单：`POST /ac/api/auth/loginDesktopClient.action`（`application/x-www-form-urlencoded`）。
 - 桌面登录态：`POST /ac/api/auth/loginDesktopClientByToken.action`，重建 Cookie 与 accountId / Activity Key。
 - 团队账户：`GET /acx/user/customer/group/curuser-group-list?start=0&limit=9999`，空列表按客户端流程 `account-init`；
-  Leader 优先，Member 取最早加入，`Disable` 返回 `account_suspended`。
+  Leader 优先，Member 取最早加入；`accountStatus=Disable` 仅表示现金账户未开通，不拦截免费账号（issue #2）。
 - 额度统计：`POST /acx/charge/account/llmapi/resource/list/statistics`（`{accountId,page,size:100}`），
   4.4.1 返回 `records` + `pages/total`，兼容旧 `list`，按 `pages` 自动翻页（上限 50 页）并解析字符串 `totalBalance`。
 - Activity Key：`createActivityApiKey` 按 4.4.1 传 `{accountId}`。
@@ -71,6 +71,7 @@ pwsh -NoProfile -File build.ps1 -SdkPath <Agent2Providers-main/wasm/sdk>
 
 ## 版本记录
 
+- **0.1.11**：修复 issue #2 —— 移除 `accountStatus=Disable` 的 403 `account_suspended` 硬拦截，避免误杀未充值免费账号；可用性交由 `config/status`、`createActivityApiKey` 与额度接口真实返回判断。
 - **0.1.10**：账号密码登录改为交互式图形验证码（`isNeedCpatcha` / `getClientCaptcha`，`captchaKey` + `jsessionid`，`1006` 自动刷新重试）；禁用绕过验证码的旧静态密码表单。
 - **0.1.9**：适配 4.4.1 额度统计 `records` 分页与字符串 `totalBalance`；团队账户迁移 `curuser-group-list` + `account-init`；Activity Key 传 `accountId`；`CLIENT_VERSION=4.4.1`。
 - **0.1.8**：metadata 显式声明 `refresh_uses_account: true`。
