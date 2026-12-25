@@ -472,15 +472,10 @@ fn enrich_session(secret: &mut Value) -> Result<()> {
         group_list = legacy.as_array().cloned().unwrap_or_default();
     }
     let chosen = pick_group(&group_list);
-    if let Some(g) = chosen {
-        if g["accountStatus"].as_str() == Some("Disable") {
-            return Err(Error::http(
-                403,
-                "当前账号已停用，您可添加自定义模型或前往SCNet充值。如有疑问，请联系平台客服。",
-            )
-            .with_code("account_suspended"));
-        }
-    }
+    // accountStatus=Disable 只代表现金/预付费账户未开通（新注册未实名/未充值免费号常见），
+    // 不代表账号被封禁，也不影响免费额度资源包与 Activity Key；官方免费模型链路仍可正常使用。
+    // 因此这里只取 accountId/groupId，不按 accountStatus 拦截；可用性交给后续 config/status、
+    // createActivityApiKey 与额度统计接口的真实返回判断（issue #2）。
     let mut account_id = chosen.and_then(|g| g["accountId"].as_str()).unwrap_or("").to_string();
     let mut group_id = chosen.and_then(|g| g["groupId"].as_str()).unwrap_or("").to_string();
     if account_id.is_empty() {
