@@ -471,16 +471,9 @@ fn enrich_session(secret: &mut Value) -> Result<()> {
         let legacy = mgmt(secret, "GET", GROUPS_LEGACY, None).unwrap_or(Value::Null);
         group_list = legacy.as_array().cloned().unwrap_or_default();
     }
+    // accountStatus 是现金/预付费账户状态，未实名未充值的免费账号默认也为 Disable，
+    // 不能据此判定账号停用；免费额度可用性由后续模型服务开通与 Activity Key 获取结果决定。
     let chosen = pick_group(&group_list);
-    if let Some(g) = chosen {
-        if g["accountStatus"].as_str() == Some("Disable") {
-            return Err(Error::http(
-                403,
-                "当前账号已停用，您可添加自定义模型或前往SCNet充值。如有疑问，请联系平台客服。",
-            )
-            .with_code("account_suspended"));
-        }
-    }
     let mut account_id = chosen.and_then(|g| g["accountId"].as_str()).unwrap_or("").to_string();
     let mut group_id = chosen.and_then(|g| g["groupId"].as_str()).unwrap_or("").to_string();
     if account_id.is_empty() {
