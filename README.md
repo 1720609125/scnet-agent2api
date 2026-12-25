@@ -46,7 +46,7 @@ Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导
 - 登录表单：`POST /ac/api/auth/loginDesktopClient.action`（`application/x-www-form-urlencoded`）。
 - 桌面登录态：`POST /ac/api/auth/loginDesktopClientByToken.action`，重建 Cookie 与 accountId / Activity Key。
 - 团队账户：`GET /acx/user/customer/group/curuser-group-list?start=0&limit=9999`，空列表按客户端流程 `account-init`；
-  Leader 优先，Member 取最早加入，`Disable` 返回 `account_suspended`。
+  Leader 优先，Member 取最早加入；`accountStatus` 为现金账户状态，不据此拦截免费模型登录。
 - 额度统计：`POST /acx/charge/account/llmapi/resource/list/statistics`（`{accountId,page,size:100}`），
   4.4.1 返回 `records` + `pages/total`，兼容旧 `list`，按 `pages` 自动翻页（上限 50 页）并解析字符串 `totalBalance`。
 - Activity Key：`createActivityApiKey` 按 4.4.1 传 `{accountId}`。
