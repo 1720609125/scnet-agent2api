@@ -98,7 +98,8 @@ function hostDispatch(method, params) {
         } });
       } else if (url.includes('curuser-group-list')) {
         reply = json({ msg: 'success', code: '0', data: [
-          { accountId: 'acct-pwd', groupId: 'grp-pwd', isGroupLeader: 'Leader', accountStatus: 'Normal' },
+          // 回归 issue #2：未充值免费号 accountStatus=Disable，但仍可正常登录并使用免费额度
+          { accountId: 'acct-pwd', groupId: 'grp-pwd', isGroupLeader: 'Leader', accountStatus: 'Disable' },
         ] });
       } else if (url.includes('config/status')) {
         reply = json({ msg: 'success', code: '0', data: { modelServiceEnabled: 1 } });
